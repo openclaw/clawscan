@@ -97,14 +97,16 @@ without a reasoning-effort or service-tier control and receives the model and
 endpoint as explicit `-m`/`-u` flags. Only the top-level package is pinned; its
 dependencies resolve at build time.
 
-The pinned release and ClawScan patches under `docker/clawscan-runtime/patches/`
-together provide these runtime contracts:
+The release already contains the [shared discovery limiter](https://github.com/NVIDIA/SkillSpector/pull/856),
+[lazy workflow startup](https://github.com/NVIDIA/SkillSpector/pull/972), and
+[serialized request budgeting](https://github.com/NVIDIA/SkillSpector/pull/980).
+The runtime patch builds on those implementations rather than replacing them.
+The pinned release and ClawScan patches together provide these contracts:
 
 - A scanner-budget-only gap on a resolved reference stays **partial** and retains
   the reason in the inspection ledger; it does not create a HIGH `AE1` finding.
   A content-driven inspection limitation or failed inventory still produces the
   finding ([NVIDIA #983](https://github.com/NVIDIA/SkillSpector/pull/983)).
-
 - SkillSpector selects LangChain's maintained `use_responses_api=True` path for
   exact `gpt-6.1-sol`, including tool calls, tool results and structured output.
   Unsupported Sol sampling controls fail before network access.
@@ -119,8 +121,9 @@ together provide these runtime contracts:
   LLM ceiling separate from bounded source applicability checks. It also keeps
   `SKILLSPECTOR_MAX_WORKFLOW_SECONDS=600` as the scanner's default. Host
   installations that don't inherit the Docker environment should set the same
-  values unless intentionally overriding them. Reaching 64 batches does not by itself
-  make subsequent fully examined prose incomplete. Additional applicable code
+  values unless intentionally overriding them. Unconfigured upstream v2.13.7
+  defaults to 256 batches and 1,080 seconds. Reaching 64 batches in the runtime
+  does not by itself make subsequent fully examined prose incomplete. Additional applicable code
   still produces an `output_limit`; file, byte, artifact and runtime limits
   remain enforced. This is not evidence that production inspection gaps closed.
 - SkillSpector's report compaction preserves distinct canonical finding IDs even
