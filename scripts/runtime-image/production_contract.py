@@ -122,6 +122,10 @@ def child_environment(output):
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "LANGSMITH_TRACING": "false",
+        # The host worker runs outside the image, so Docker ENV is not inherited.
+        "SKILLSPECTOR_TP4_MAX_BATCHES": "64",
+        "SKILLSPECTOR_TP4_BOUNDED_APPLICABILITY": "1",
+        "SKILLSPECTOR_MAX_WORKFLOW_SECONDS": "600",
     }
 
 
