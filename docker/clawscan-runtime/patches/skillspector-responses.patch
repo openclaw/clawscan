@@ -17,7 +17,7 @@ index e448bc3d78e21dc83e91af7fbdff80aab4059800..f3d365a208031e5cb89b173645d15f78
 +++ b/src/skillspector/artifacts.py
 @@ -12,17 +12,20 @@ that was inspected.
  from __future__ import annotations
- 
+
  import re
 +import sys
  import tarfile
@@ -34,13 +34,13 @@ index e448bc3d78e21dc83e91af7fbdff80aab4059800..f3d365a208031e5cb89b173645d15f78
  from io import StringIO
  from typing import NamedTuple, NotRequired
 +from uuid import uuid4
- 
+
  from typing_extensions import TypedDict
- 
+
 @@ -154,6 +157,208 @@ class SecurityTextView:
          return bool(self.reconstructed_source_spans(derived_start, derived_end))
- 
- 
+
+
 +@dataclass(frozen=True, slots=True)
 +class _PackedOffsets:
 +    typecode: str
@@ -512,11 +512,11 @@ index 87fc10816a15a3a573876f2b11da38896847755c..0fddb9626e5e67a839a6f45228afbf1d
 @@ -17,7 +17,6 @@ from collections.abc import Callable
  from dataclasses import dataclass
  from typing import Literal
- 
+
 -import tree_sitter_javascript
  import tree_sitter_typescript
  from tree_sitter import Language, Node, Parser, Tree
- 
+
 @@ -27,7 +26,6 @@ ParseFailure = Literal["resource_limit", "malformed_input", "unsupported_syntax"
  _MAX_DEPTH = 128
  _MAX_SECONDS = 2.0
@@ -533,11 +533,11 @@ index 87fc10816a15a3a573876f2b11da38896847755c..0fddb9626e5e67a839a6f45228afbf1d
 +    native_timeout_micros: int | None = None,
  ) -> JavaScriptProgram | None:
      """Return complete syntax, or no ownership on malformed/over-budget input.
- 
+
 @@ -75,7 +75,9 @@ def parse_javascript_source(
          if failures is not None:
              failures.append(reason)
- 
+
 -    if len(content) > MAX_JAVASCRIPT_SOURCE_CHARS:
 +    if len(content) > MAX_JAVASCRIPT_SOURCE_CHARS or (
 +        max_source_bytes is not None and len(content) > max_source_bytes
@@ -2132,7 +2132,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..ca44307ac719bb7876201e62f4bea367
 +    _javascript_program: JavaScriptProgram | None = None,
  ) -> JavaScriptTemplateSpans | None:
      """Prove host delimiters while retaining unresolved executable templates.
- 
+
 @@ -1929,9 +1930,14 @@ def javascript_template_spans(
      """
      if "`" not in content:
@@ -3949,8 +3949,8 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 +++ b/src/skillspector/llm_analyzer_base.py
 @@ -924,6 +924,17 @@ class LLMAnalysisResult(BaseModel):
      findings: list[LLMFinding] = Field(default_factory=list)
- 
- 
+
+
 +class SemanticSourceResult(BaseModel):
 +    """A separate, explicitly acknowledged result for one submitted source."""
 +
@@ -3970,11 +3970,11 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
      source_end_column: int | None = None
      source_line_length: int | None = None
 +    members: tuple[Batch, ...] = ()
- 
+
      @property
      def is_chunk(self) -> bool:
 @@ -954,6 +966,8 @@ class Batch:
- 
+
      @property
      def file_label(self) -> str:
 +        if self.members:
@@ -3984,8 +3984,8 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              label += f" (lines {self.start_line}\u2013{self.end_line})"
 @@ -1222,11 +1236,53 @@ def _consolidate_fragment_ledger_events(
      return result, status
- 
- 
+
+
 +def _expand_packet_outcome(outcome: BatchExecutionResult) -> BatchExecutionResult:
 +    """Map request-level results back to their original files and line ranges."""
 +
@@ -4053,11 +4053,11 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 @@ -1611,7 +1670,7 @@ class LLMAnalyzerBase:
                  return fallback
          return bind_structured_output(llm, schema, self.model, preserve_text=preserve_text)
- 
+
 -    def _fallback_structured_output(self, llm: object) -> object | None:
 +    def _fallback_structured_output(self, llm: object, schema: type | None = None) -> object | None:
          """Rebind the response schema as an unforced tool call, once per analyzer.
- 
+
          Returns ``None`` when the model cannot take the fallback shape, so the
 @@ -1620,9 +1679,10 @@ class LLMAnalyzerBase:
          shown it rejects ``json_schema``, so later batches bind the fallback
@@ -4073,7 +4073,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              self._use_structured_output_fallback = True
          return fallback
 @@ -1739,6 +1799,7 @@ class LLMAnalyzerBase:
- 
+
          batches: list[Batch] = []
          for path in file_paths:
 +            self._require_time_remaining()
@@ -4083,16 +4083,16 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 @@ -1847,6 +1908,8 @@ class LLMAnalyzerBase:
                              max_input_bytes,
                          )
- 
+
 +        if getattr(self, "_pack_files", False):
 +            return self._pack_semantic_sources(batches, **prompt_kwargs)
          return batches
- 
+
      def _fragment_source_line(self, batch: Batch, **prompt_kwargs: object) -> list[Batch]:
 @@ -1921,6 +1984,154 @@ class LLMAnalyzerBase:
              prompt += structured_output_instructions(self.response_schema)
          return len(prompt.encode("utf-8", errors="replace"))
- 
+
 +    def _pack_semantic_sources(
 +        self, sources: list[Batch], *, max_findings: int | None = None, **prompt_kwargs: object
 +    ) -> list[Batch]:
@@ -4242,7 +4242,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 +        return [batch for _, batch in sorted(packets, key=lambda item: item[0])]
 +
      # -- Prompt / parse -----------------------------------------------------
- 
+
      def build_prompt(self, batch: Batch, **kwargs: object) -> str:
 @@ -1930,6 +2141,36 @@ class LLMAnalyzerBase:
          so the LLM can reference exact line numbers in its findings.
@@ -4300,9 +4300,9 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              if batch.source_start_column is not None and any(
                  finding.start_line != batch.start_line
 @@ -1960,12 +2212,34 @@ class LLMAnalyzerBase:
- 
+
      # -- Run loop -----------------------------------------------------------
- 
+
 -    def _serialized_input(self, prompt: str) -> str:
 -        if self.response_schema is not None:
 -            return prompt + structured_output_instructions(self.response_schema)
@@ -4317,7 +4317,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 +                raise _StructuredResponseValidationError
 +            findings.append(finding.to_finding(member.file_path))
 +        return findings
- 
+
 -    def _count_prompt_tokens(self, prompt: str, *, chat_model: object | None = None) -> int:
 +    def _packet_response_schema(self) -> type:
 +        return SemanticPacketResult
@@ -4345,7 +4345,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              counter = counters[key]
 -        return counter(self._serialized_input(prompt)) + REQUEST_FRAMING_TOKENS
 +        return counter(self._serialized_input(prompt, batch=batch)) + REQUEST_FRAMING_TOKENS
- 
+
 -    def _prompt_fits_budget(self, prompt: str) -> bool:
 +    def _prompt_fits_budget(self, prompt: str, *, batch: Batch | None = None) -> bool:
 +        self._require_time_remaining()
@@ -4355,7 +4355,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
          except LLMInputBudgetError:
              return False
          return True
- 
+
 -    def _check_prompt_budget(self, prompt: str, *, chat_model: object | None = None) -> None:
 +    def _check_prompt_budget(
 +        self, prompt: str, *, chat_model: object | None = None, batch: Batch | None = None
@@ -4407,7 +4407,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 @@ -2102,7 +2384,7 @@ class LLMAnalyzerBase:
          logger.debug("LLM response for %s", batch.file_label)
          return batch, self.parse_response(response, batch)
- 
+
 -    def _formatting_call(self, source: str) -> tuple[object, str]:
 +    def _formatting_call(self, source: str, batch: Batch) -> tuple[object, str]:
          """Reuse the provider, schema and shrinking deadline for one formatting attempt."""
@@ -4432,7 +4432,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              llm,
              schema,
 @@ -2130,7 +2412,7 @@ class LLMAnalyzerBase:
- 
+
      def _format_batch(self, batch: Batch, source: str) -> tuple[Batch, list]:
          try:
 -            runnable, prompt = self._formatting_call(source)
@@ -4441,7 +4441,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
              _require_structured_response(response)
          except (StructuredOutputParseError, ValidationError) as exc:
 @@ -2142,7 +2424,7 @@ class LLMAnalyzerBase:
- 
+
      async def _aformat_batch(self, batch: Batch, source: str) -> tuple[Batch, list]:
          try:
 -            runnable, prompt = self._formatting_call(source)
@@ -4452,7 +4452,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
 @@ -2412,7 +2694,55 @@ class LLMAnalyzerBase:
          except (ValueError, TypeError):
              return None
- 
+
 +    def _recover_packet(self, batch: Batch, source: str) -> _RecoveredBatch:
 +        """Recover acknowledged evidence, never infer a missing source identity.
 +
@@ -4507,7 +4507,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
          answer = None
 @@ -2443,6 +2773,8 @@ class LLMAnalyzerBase:
                  return self._recovered_result(batch, items, False, exc)
- 
+
      async def _arecover_batch(self, batch: Batch, prompt: str, source: str) -> _RecoveredBatch:
 +        if batch.members:
 +            return self._recover_packet(batch, source)
@@ -4515,7 +4515,7 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
          plan = self._field_recovery_plan(batch, prompt, source, items)
          answer = None
 @@ -2474,6 +2806,8 @@ class LLMAnalyzerBase:
- 
+
      def _retain_original_findings(self, batch: Batch, source: str) -> list:
          """Keep established evidence alongside a terminal failure, without provider calls."""
 +        if batch.members:
@@ -5027,7 +5027,7 @@ index c8176ecfd7b97e30255ed87b75790124df0da4e1..83f4e1a51357b2c7653a5c4bfd5713f2
      StaticParserDiagnostic,
  )
 +from skillspector.markdown_source import MarkdownCodeSpanClosers as MarkdownCodeSpanClosers
- 
+
  _MAX_SOURCE_CHARS = 131_072
  _MAX_TOKENS = 16_384
 diff --git a/src/skillspector/nodes/analyzers/mcp_tool_poisoning.py b/src/skillspector/nodes/analyzers/mcp_tool_poisoning.py
@@ -5035,13 +5035,13 @@ index 0c2b90b661ebccde1e1325b6d77bf4156258baf4..a4ed6de8151df4876678be1166fe74bf
 --- a/src/skillspector/nodes/analyzers/mcp_tool_poisoning.py
 +++ b/src/skillspector/nodes/analyzers/mcp_tool_poisoning.py
 @@ -113,6 +113,7 @@ def _tp4_max_batches_from_environment(value: str | None) -> int:
- 
- 
+
+
  TP4_MAX_BATCHES = _tp4_max_batches_from_environment(os.environ.get("SKILLSPECTOR_TP4_MAX_BATCHES"))
 +TP4_BOUNDED_APPLICABILITY = os.environ.get("SKILLSPECTOR_TP4_BOUNDED_APPLICABILITY") == "1"
- 
+
  _CATEGORY = "MCP Tool Poisoning"
- 
+
 @@ -1425,7 +1426,10 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                  )
                  add_partial_once(_tp4_partial_event(path, stop_reason, **stop_metrics))
@@ -5066,11 +5066,11 @@ index b0ae4957d90b88801ba55f49fe4d1eb087efc948..e2cfb048fd9ff58cd8077a339a5e83cf
 +from dataclasses import asdict, dataclass
  from typing import Any
  from urllib.parse import quote
- 
+
 @@ -39,6 +39,10 @@ from skillspector.logging_config import get_logger
- 
+
  logger = get_logger(__name__)
- 
+
 +_OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 +# Full package queries avoid serial detail-request fanout; this is not a coverage cap.
 +_FULL_QUERY_THRESHOLD = 16
@@ -5119,11 +5119,11 @@ index b0ae4957d90b88801ba55f49fe4d1eb087efc948..e2cfb048fd9ff58cd8077a339a5e83cf
 +            max_result_bytes=max(0, MAX_OSV_RESULT_BYTES),
              limitations=[],
          )
- 
+
 @@ -194,6 +207,43 @@ class OsvQueryBudget:
          )
- 
- 
+
+
 +def _retain_results(results: list[VulnResult], budget: OsvQueryBudget) -> list[VulnResult]:
 +    """Charge every retained record, cached or fresh, against aggregate evidence caps."""
 +    retained: list[VulnResult] = []
@@ -5170,8 +5170,8 @@ index b0ae4957d90b88801ba55f49fe4d1eb087efc948..e2cfb048fd9ff58cd8077a339a5e83cf
          return None
 -    return list(results[:MAX_OSV_VULNS_PER_PACKAGE])
 +    return list(results)
- 
- 
+
+
  def _put_cache(key: tuple[str, str | None, str], results: list[VulnResult]) -> None:
      # The cache is process-global, so keep both its keys and values bounded.
 +    if len(results) > MAX_OSV_CACHE_RESULTS_PER_ENTRY:
@@ -5181,13 +5181,13 @@ index b0ae4957d90b88801ba55f49fe4d1eb087efc948..e2cfb048fd9ff58cd8077a339a5e83cf
          del _cache[next(iter(_cache))]
 -    _cache[key] = (time.monotonic(), list(results[:MAX_OSV_VULNS_PER_PACKAGE]))
 +    _cache[key] = (time.monotonic(), list(results))
- 
- 
+
+
  def clear_cache() -> None:
 @@ -485,6 +538,81 @@ def _request_json_bounded(
      raise ValueError("OSV response was unavailable")
- 
- 
+
+
 +def _fetch_package_details(
 +    vuln_ids: list[str],
 +    query: dict[str, object],
@@ -5457,7 +5457,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 @@ -8179,6 +8195,41 @@ class _JavaScriptTemplateOwnership:
              ParserUncheckedScope.REMAINING_INPUT,
          )
- 
+
 +    def constructed_value_diagnostic(self) -> StaticParserDiagnostic | None:
 +        if self._values is None:
 +            return None
@@ -5498,7 +5498,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
          self._owned_spans()
 @@ -8190,6 +8241,9 @@ class _JavaScriptTemplateOwnership:
          return None
- 
+
      def owns(self, position: int) -> bool:
 +        if self._values is not None and self._values.complete():
 +            if self._values.data_literal(position) is not None:
@@ -5624,8 +5624,8 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
                      "\r\n"
 @@ -13435,6 +13551,21 @@ def prepare_analysis(
      return _PreparedYamlAnalysis(parser, check_runtime) if parser is not None else None
- 
- 
+
+
 +def has_opaque_constructed_values(
 +    content: str,
 +    check_runtime: Callable[[], None],
@@ -5646,8 +5646,8 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
      check_runtime: Callable[[], None],
 @@ -14846,6 +14977,162 @@ def _normalized_bash_comment_diagnostic(
      )
- 
- 
+
+
 +def _needs_shell_frontier_check(content: str) -> bool:
 +    if "$" not in content and "`" not in content:
 +        return False
@@ -5851,8 +5851,8 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +    ):
 +        return _shell_frontier_diagnostic(content, check_runtime)
      return exhausted
- 
- 
+
+
 @@ -15195,6 +15514,10 @@ def _has_bounded_parse_exhaustion(
          structural_quote_openers = json_projection.openers
      elif file_type in {"json", "markdown"} and complete_context:
@@ -5873,8 +5873,8 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +    if javascript_source is not None:
 +        return javascript_source.constructed_value_diagnostic()
      return None
- 
- 
+
+
 diff --git a/src/skillspector/nodes/analyzers/static_runner.py b/src/skillspector/nodes/analyzers/static_runner.py
 index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc568a4009ca 100644
 --- a/src/skillspector/nodes/analyzers/static_runner.py
@@ -5921,7 +5921,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
 @@ -3003,37 +3009,40 @@ def _scan_declared_marker_views(
      if parser_file_type is None and path.lower().endswith((".html", ".htm")):
          file_type = "html"
- 
+
 -    def shell_quote_closers() -> set[int]:
 -        # Reuse the complete-source lexical proof. Unsupported source returns
 -        # no closers; the foundational reconstruction layer needs no analyzer import.
@@ -5934,7 +5934,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
 -        return closers
 +    source_strings: PythonStringClosers | StructuredStringClosers | ShellStringClosers | None = None
 +    supplemental_strings: MarkdownCodeSpanClosers | CSVStringClosers | None = None
- 
+
 -    source_strings: PythonStringClosers | StructuredStringClosers | ShellStringClosers = (
 -        PythonStringClosers(content, check_runtime)
 -        if file_type == "python"
@@ -5965,7 +5965,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
 +        if source_strings is None:
 +            if file_type == "shell":
 +                from . import static_patterns_tool_misuse as shell_parser
- 
+
 -        source_strings = ShellStringClosers(
 -            content,
 -            shell_parser._next_shell_invocation_word,
@@ -5985,7 +5985,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
 +            else:
 +                source_strings = StructuredStringClosers(content, file_type, check_runtime)
 +        return source_strings.closes_string(offset)
- 
+
      for owned_start, raw_start in zip(owned_starts, raw_starts, strict=True):
          check_runtime()
 @@ -3056,6 +3065,7 @@ def _scan_declared_marker_views(
@@ -6217,7 +6217,7 @@ index 6e408a4ed362c0de06e1b144da2221db960df4a9..1a60a2887ff4a93bed03eae796cb311e
              break
 @@ -2474,7 +2484,14 @@ def _project_manifest(
          manifest["version"] = _scalar_text(version)
- 
+
      manifest["triggers"] = _string_list(data.get("triggers", []))
 -    manifest["permissions"] = _string_list(data.get("permissions", []))
 +    # Charge structured permissions to the same output, depth and time limits
@@ -6233,7 +6233,7 @@ index 6e408a4ed362c0de06e1b144da2221db960df4a9..1a60a2887ff4a93bed03eae796cb311e
      # `Bash(git status:*) Read` stays two grants.
 @@ -2522,7 +2539,7 @@ def _parse_manifest(
      """Parse bounded SKILL.md or skill.md frontmatter and retain the version source.
- 
+
      Returns dict with name, description, version, triggers (list), permissions
 -    (list), allowed-tools (list), parameters (list), along with the optional
 +    (list or mapping), allowed-tools (list), parameters (list), along with the optional
@@ -6243,7 +6243,7 @@ index 6e408a4ed362c0de06e1b144da2221db960df4a9..1a60a2887ff4a93bed03eae796cb311e
 @@ -3717,6 +3734,69 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
              )
          )
- 
+
 +    # Decode only a structurally validated passive PDF subset. Unknown/active
 +    # content retains an explicit incomplete interpretation. Original bytes stay
 +    # in raw_file_cache; the canonical single-line view carries its byte digest.
@@ -6335,8 +6335,8 @@ index 761bd771f4fabbebf902e153303e09e1bc9bc644..2647e24ebfe36c2c1b435062fd5b1ebe
                  finding.code_snippet or finding.context,
 @@ -195,7 +197,7 @@ def _occurrence_surface(finding: Finding, occurrence: dict[str, object]) -> str:
      return infer_surface(file)
- 
- 
+
+
 -def deduplicate(findings: list[Finding]) -> list[Finding]:
 +def deduplicate(findings: list[Finding], *, preserve_finding_ids: bool = False) -> list[Finding]:
      """Aggregate classification-equivalent exact matches while preserving occurrences."""
@@ -6367,7 +6367,7 @@ index 33dccc09713807a8aeb320b560c02bb0afcf914a..dc606de205dc849bc85488337b90c5ad
 @@ -12,7 +12,12 @@ import zlib
  from collections.abc import Mapping, Sequence
  from pathlib import PurePosixPath
- 
+
 -from skillspector.artifacts import ArtifactDisposition, ContentKind, ReferenceKind
 +from skillspector.artifacts import (
 +    ArtifactDisposition,
@@ -6384,11 +6384,11 @@ index 33dccc09713807a8aeb320b560c02bb0afcf914a..dc606de205dc849bc85488337b90c5ad
  )
 -from skillspector.state import SkillspectorState
 +from skillspector.state import SkillspectorState, merge_inspection_ledger
- 
+
  _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
  _PNG_ALLOWED_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND"})
 @@ -1230,6 +1235,7 @@ def _reconcile_inspected_containers(state: SkillspectorState) -> dict[str, objec
- 
+
  def finalize_inspection_ledger(state: SkillspectorState) -> dict[str, object]:
      """Validate full internal facts and derive the public completeness projection."""
 +    clear_security_view_cache(state.get("security_text_view_cache_key"))
@@ -6435,19 +6435,19 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
 @@ -13,7 +13,7 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
- 
+
 -"""Meta-analyzer node: per-file LLM filtering and enrichment of findings.
 +"""Meta-analyzer node: source-scoped LLM filtering and enrichment of findings.
- 
+
  Uses :class:`LLMMetaAnalyzer` (extending
  :class:`~skillspector.nodes.llm_analyzer_base.LLMAnalyzerBase`) with
 @@ -27,7 +27,7 @@ from collections.abc import Callable
  from dataclasses import replace
  from typing import Any, Literal
- 
+
 -from pydantic import BaseModel, Field, field_validator
 +from pydantic import BaseModel, Field, ValidationError, field_validator
- 
+
  from skillspector.constants import _SKILLSPECTOR_DEFAULT_MODEL
  from skillspector.dependency_sources import redact_text
 @@ -50,6 +50,8 @@ from skillspector.llm_analyzer_base import (
@@ -6469,8 +6469,8 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
      SkillspectorState,
 @@ -151,6 +154,17 @@ class MetaAnalyzerResult(BaseModel):
          return v
- 
- 
+
+
 +class MetaSourceResult(BaseModel):
 +    """An explicit acknowledgement of one submitted source, including empty reviews."""
 +
@@ -6492,24 +6492,24 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
 +    elif isinstance(permissions, dict) and permissions:
 +        parts.append(f"Permissions: {json.dumps(permissions, ensure_ascii=False, sort_keys=True)}")
      return "\n".join(parts) if parts else "No metadata available"
- 
- 
+
+
 @@ -391,10 +407,10 @@ def _mark_review_failed(finding: Finding) -> Finding:
- 
- 
+
+
  class LLMMetaAnalyzer(LLMAnalyzerBase):
 -    """Per-file LLM filter/enrichment of static findings.
 +    """Review static findings in batches of independently identified source units.
- 
+
 -    Uses :class:`MetaAnalyzerResult` as the structured output schema so the LLM
 -    response is validated automatically — no manual JSON parsing needed.
 +    Single-unit requests use MetaAnalyzerResult; packets require MetaPacketResult
 +    to acknowledge every source and bind each assessment to its own finding.
      """
- 
+
      response_schema = MetaAnalyzerResult
 @@ -430,6 +446,42 @@ class LLMMetaAnalyzer(LLMAnalyzerBase):
- 
+
      def build_prompt(self, batch: Batch, **kwargs: object) -> str:
          metadata_text = redact_text(str(kwargs.get("metadata_text", "No metadata available")))
 +        if batch.members:
@@ -6574,12 +6574,12 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
 +        return self._pack_semantic_sources(
 +            [unit for unit in units if unit.findings], max_findings=16, **prompt_kwargs
 +        )
- 
+
      def _fragment_source_line(self, batch: Batch, **prompt_kwargs: object) -> list[Batch]:
          if batch.file_path in getattr(self, "_redacted_source_files", set()):
              return [batch]
          return super()._fragment_source_line(batch, **prompt_kwargs)
- 
+
 +    def _packet_response_schema(self) -> type:
 +        return MetaPacketResult
 +
@@ -6672,8 +6672,8 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
              d["_file"] = batch.file_path
 @@ -646,28 +787,55 @@ def _meta_batch_work_id(batch: Batch) -> str:
      return identity
- 
- 
+
+
 +def _meta_source_units(requests: list[Batch]) -> list[Batch]:
 +    return [unit for request in requests for unit in request.members or (request,)]
 +
@@ -6745,16 +6745,16 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
          return events, analyzer_status_event(analyzer_id="meta_analyzer", status="completed")
 -    return _consolidate_fragment_ledger_events("meta_analyzer", events, batches)
 +    return _consolidate_fragment_ledger_events("meta_analyzer", events, _meta_source_units(batches))
- 
- 
+
+
  def _effective_finding_ids(findings: list[Finding]) -> list[str]:
 @@ -835,12 +1003,10 @@ def _runtime_limited_events(findings: list[Finding]) -> list[InspectionLedgerEve
- 
- 
+
+
  def meta_analyzer(state: SkillspectorState) -> MetaAnalyzerResponse:
 -    """Filter and enrich findings via per-file LLM calls.
 +    """Filter and enrich findings via bounded source packets.
- 
+
 -    When ``use_llm`` is *True* and an LLM API key is configured (see
 -    ``llm_utils._resolve_llm_credentials``), each file that has at least one
 -    finding gets its own LLM call (or multiple calls if the file is too
@@ -6788,7 +6788,7 @@ index 04eb8f5c5d29ada3f66b9f8fefdcb22fca2a5cc3..fde9165b4de23e0b2ef00e05b77f4883
 +            len(requests),
              model,
          )
- 
+
 -        returned_results = run_async(analyzer.arun_batches(batches, metadata_text=metadata_text))
 +        returned_results = run_async(analyzer.arun_batches(requests, metadata_text=metadata_text))
          detailed = getattr(analyzer, "_last_batch_outcome", None)
@@ -7534,8 +7534,8 @@ index 1cd08085680e344cbee0494ce48b2743b9b81857..4a808e36b53478ea609327ef6d94c6c2
 +++ b/src/skillspector/security_reconstruction.py
 @@ -963,6 +963,26 @@ def validated_json_string_spans(
      return spans
- 
- 
+
+
 +def validated_inline_json_string_spans(
 +    text: str, check_runtime: Callable[[], None]
 +) -> list[tuple[int, int]]:
@@ -7946,9 +7946,9 @@ index 1bf18177beb9c513c29c4febb5abf8e3bd1e3564..661d3fc58e9eb95e98f84e4815dd4b56
 --- a/src/skillspector/state.py
 +++ b/src/skillspector/state.py
 @@ -17,6 +17,7 @@
- 
+
  from __future__ import annotations
- 
+
 +import json
  import math
  import operator
@@ -7963,8 +7963,8 @@ index 1bf18177beb9c513c29c4febb5abf8e3bd1e3564..661d3fc58e9eb95e98f84e4815dd4b56
      AnalyzerStatusEvent,
 @@ -187,48 +189,85 @@ def merge_findings_by_id(existing: list[Finding], updates: list[Finding]) -> lis
      return merged
- 
- 
+
+
 +def _ledger_event_bytes(event: InspectionLedgerEvent) -> int:
 +    """Size of a row in the compact ASCII wire representation, including escapes."""
 +    return len(json.dumps(event, ensure_ascii=True, separators=(",", ":")))
@@ -8076,8 +8076,8 @@ index 1bf18177beb9c513c29c4febb5abf8e3bd1e3564..661d3fc58e9eb95e98f84e4815dd4b56
 +            retained_bytes -= sizes.pop() + bool(retained)
 +        else:
 +            omitted_path = "SKILL.md"
- 
- 
+
+
  def merge_inspection_notices(
 @@ -296,6 +335,7 @@ class SkillspectorState(TypedDict, total=False):
      # Key for the process-local parsed-AST cache.  The ASTs themselves stay
@@ -8502,7 +8502,7 @@ index fc7e45319539549e2e1ab51bb834c53e1e2b0f85..155da9c54b3c0ee472e95a8b7682c840
 --- a/tests/unit/test_model_capabilities.py
 +++ b/tests/unit/test_model_capabilities.py
 @@ -349,15 +349,16 @@ class TestOpenAIStructuredOutput:
- 
+
          assert chain.invoke("analyse this") == Verdict(ok=True)
          request = requests[0]
 -        assert request["response_format"]["type"] == "json_schema"
@@ -8519,13 +8519,13 @@ index fc7e45319539549e2e1ab51bb834c53e1e2b0f85..155da9c54b3c0ee472e95a8b7682c840
 -        assert "temperature" not in request and "reasoning_effort" not in request
 +        assert request["max_output_tokens"] == 128_000
 +        assert "temperature" not in request and "reasoning" not in request
- 
+
      @pytest.mark.parametrize(
          "model", ["azure/anthropic/claude-opus-5-5", "aws/anthropic/bedrock-claude-sonnet-5-5"]
 @@ -553,13 +554,11 @@ class TestOpenAIProtocolControls:
          assert chat_model_requested_controls(llm)["temperature"] == 0.2
          assert llm.reasoning_effort == "minimal"
- 
+
 -    def test_seed_is_forwarded_to_gpt_6_1_sol(self, monkeypatch: pytest.MonkeyPatch) -> None:
 +    def test_seed_is_rejected_on_sol_responses(self, monkeypatch: pytest.MonkeyPatch) -> None:
          provider = _openai_protocol_provider(monkeypatch, OpenAIProvider)
@@ -8536,8 +8536,8 @@ index fc7e45319539549e2e1ab51bb834c53e1e2b0f85..155da9c54b3c0ee472e95a8b7682c840
 -        assert chat_model_controls(llm)["seed"] == 42
 +        with pytest.raises(UnsupportedControlError, match="SKILLSPECTOR_SEED"):
 +            provider.create_chat_model("gpt-6.1-sol", max_tokens=1_000)
- 
- 
+
+
  class TestAzureOpenAIControls:
 diff --git a/tests/unit/test_osv_client.py b/tests/unit/test_osv_client.py
 index 5890144e112ef8cd6ce1a1662af44b429eeea409..b808efb7f3973220b0a619213a5bea88b7a464a3 100644
@@ -8546,7 +8546,7 @@ index 5890144e112ef8cd6ce1a1662af44b429eeea409..b808efb7f3973220b0a619213a5bea88
 @@ -527,7 +527,7 @@ class TestQueryResourceBounds:
      def test_truncated_provider_result_is_not_cached(self, monkeypatch: pytest.MonkeyPatch) -> None:
          import skillspector.nodes.analyzers.osv_client as osv
- 
+
 -        monkeypatch.setattr(osv, "MAX_OSV_VULNS_PER_PACKAGE", 1)
 +        monkeypatch.setattr(osv, "MAX_OSV_RESULTS", 1)
          batch = {"results": [{"vulns": [{"id": "OSV-1"}, {"id": "OSV-2"}]}]}
@@ -8554,8 +8554,8 @@ index 5890144e112ef8cd6ce1a1662af44b429eeea409..b808efb7f3973220b0a619213a5bea88
          detail = MagicMock()
 @@ -603,6 +603,153 @@ def _run_query(
          query_batch(packages, ECOSYSTEM_PYPI, budget=budget)
- 
- 
+
+
 +def test_large_advisory_set_uses_one_full_query_without_detail_fanout(monkeypatch):
 +    from skillspector.nodes.analyzers import osv_client as osv
 +
@@ -8705,7 +8705,7 @@ index 5890144e112ef8cd6ce1a1662af44b429eeea409..b808efb7f3973220b0a619213a5bea88
 +
  class TestCallScopedReachability:
      """was_osv_reachable(budget) must depend only on that budget's own calls."""
- 
+
 diff --git a/uv.lock b/uv.lock
 index bb42d5c0ae0fd516c868b527c7a43fadf472da55..bf8d7913982c3cc4f2042d0ff2073acc434edb6b 100644
 --- a/uv.lock
@@ -8713,7 +8713,7 @@ index bb42d5c0ae0fd516c868b527c7a43fadf472da55..bf8d7913982c3cc4f2042d0ff2073acc
 @@ -1460,6 +1460,116 @@ wheels = [
      { url = "https://files.pythonhosted.org/packages/ce/62/b40b382fa0c66fee1478073eb8db352a4a6beda4a1adccf1df911d8c289c/librt-0.11.0-cp314-cp314t-win_arm64.whl", hash = "sha256:dee008f20b542e3cd162ba338a7f9ec0f6d23d395f66fe8aeeec3c9d067ea253", size = 102572, upload-time = "2026-05-10T18:17:06.809Z" },
  ]
- 
+
 +[[package]]
 +name = "lxml"
 +version = "6.1.3"
@@ -8830,7 +8830,7 @@ index bb42d5c0ae0fd516c868b527c7a43fadf472da55..bf8d7913982c3cc4f2042d0ff2073acc
 @@ -1941,6 +2051,130 @@ install = [
      { name = "backports-zstd", marker = "python_full_version < '3.14'" },
  ]
- 
+
 +[[package]]
 +name = "pikepdf"
 +version = "10.17.0"
