@@ -685,10 +685,10 @@ index 87fc10816a15a3a573876f2b11da38896847755c..0fddb9626e5e67a839a6f45228afbf1d
      if tree is None or time.monotonic() >= deadline:
 diff --git a/src/skillspector/javascript_diagnostic_values.py b/src/skillspector/javascript_diagnostic_values.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bb92036b3849d1439dd0ffb1f1703abce8414a8
+index 0000000000000000000000000000000000000000..c12156d697b99711fa04cdf9ff76eccbb25de972
 --- /dev/null
 +++ b/src/skillspector/javascript_diagnostic_values.py
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,614 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Scalar provenance for a template's own native console consumer.
@@ -698,6 +698,95 @@ index 0000000000000000000000000000000000000000..3bb92036b3849d1439dd0ffb1f1703ab
 +"""
 +
 +from skillspector.javascript_native_values import NativeValidatorValues
++
++MAX_PROCESS_CONSOLE_NODES = 256
++
++
++def isolated_process_console_edge(root):
++    """Candidate for a *directional* result-to-console proof, not command ownership.
++
++    Only a literal-argv producer followed by a direct read of its immutable result.
++    No second operation, argument elision, or other result consumer can borrow it.
++    Native identities, encoding, scalar type, and effects still require the strict
++    diagnostic proof on this same tree. No source ranges are granted.
++    """
++    # A bounded optional certificate, never another whole-file limit. Larger
++    # programs simply retain the existing independent scanner diagnostics.
++    if root.descendant_count > MAX_PROCESS_CONSOLE_NODES:
++        return None
++    children = NativeValidatorValues.children
++    field = NativeValidatorValues.field
++    statements = children(root)
++    if [n.type for n in statements] != [
++        "import_statement",
++        "lexical_declaration",
++        "expression_statement",
++    ]:
++        return None
++    imp, declaration, emit = statements
++    source = field(imp, "source")
++    if source is None or source.text not in {b"'node:child_process'", b'"node:child_process"'}:
++        return None
++    imports = children(imp)
++    if len(imports) != 2 or imports[0].type != "import_clause":
++        return None
++    names = children(imports[0])
++    if len(names) != 1 or names[0].type != "named_imports":
++        return None
++    specs = children(names[0])
++    if len(specs) != 1 or (name := field(specs[0], "name")) is None or name.text != b"spawnSync":
++        return None
++    decls = children(declaration)
++    if declaration.children[0].type != "const" or len(decls) != 1:
++        return None
++    binding, producer = field(decls[0], "name"), field(decls[0], "value")
++    callee = field(producer, "function")
++    local = field(specs[0], "alias") or name
++    if (
++        binding is None
++        or binding.type != "identifier"
++        or callee is None
++        or callee.text != local.text
++    ):
++        return None
++    args = children(field(producer, "arguments"))
++    if (
++        len(args) != 3
++        or args[0].type != "string"
++        or args[1].type != "array"
++        or args[1].child_count > 128
++    ):
++        return None
++    entries = [n for n in args[1].children if n.type not in {"[", "]", "comment"}]
++    if any(n.type != "string" for n in entries[::2]) or any(n.type != "," for n in entries[1::2]):
++        return None
++    outputs = children(emit)
++    if len(outputs) != 1 or outputs[0].type != "call_expression":
++        return None
++    values = children(field(outputs[0], "arguments"))
++    if len(values) != 1 or values[0].type != "template_string":
++        return None
++    template = values[0]
++    fields = [part for part in children(template) if part.type == "template_substitution"]
++    if len(fields) != 1 or len(parts := children(fields[0])) != 1:
++        return None
++    value = parts[0]
++    if value.type == "call_expression":
++        member = field(value, "function")
++        method = field(member, "property")
++        if method is None or method.text != b"trim" or children(field(value, "arguments")):
++            return None
++        value = field(member, "object")
++    stream, result = field(value, "property"), field(value, "object")
++    if (
++        stream is None
++        or stream.text not in {b"stderr", b"stdout"}
++        or result is None
++        or result.type != "identifier"
++        or result.text != binding.text
++    ):
++        return None
++    return imp, template
 +
 +
 +def unowned_input_console_templates(program, check_runtime, data_results, printed_calls):
@@ -2242,10 +2331,10 @@ index 0000000000000000000000000000000000000000..72111203d326cd01db5ebb624cb0f28b
 +        return None
 diff --git a/src/skillspector/javascript_source.py b/src/skillspector/javascript_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..78f36f3783cca509b29cbccf9dd057d14336d3c0
+index 0000000000000000000000000000000000000000..b284d4485838c4d1ca25e5f323809c5bf628e04e
 --- /dev/null
 +++ b/src/skillspector/javascript_source.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,249 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Bounded syntax ownership after a closed JavaScript value/use proof.
@@ -2262,7 +2351,10 @@ index 0000000000000000000000000000000000000000..78f36f3783cca509b29cbccf9dd057d1
 +
 +from skillspector.inspection_ledger import StaticParserDiagnostic
 +from skillspector.javascript_ast import JavaScriptProgram, ParseFailure, parse_javascript_source
-+from skillspector.javascript_diagnostic_values import unowned_input_console_templates
++from skillspector.javascript_diagnostic_values import (
++    MAX_PROCESS_CONSOLE_NODES,
++    unowned_input_console_templates,
++)
 +from skillspector.javascript_native_calls import _ordinary_native_calls
 +from skillspector.javascript_values import (
 +    OwnershipBudgetExceededError,
@@ -2375,6 +2467,17 @@ index 0000000000000000000000000000000000000000..78f36f3783cca509b29cbccf9dd057d1
 +            and not self._evidence.ownership_gap
 +        )
 +
++    def proves_process_console_edge(self, import_id: int, template_id: int) -> bool:
++        program = self.program()
++        if program is None or program.root_node.descendant_count > MAX_PROCESS_CONSOLE_NODES:
++            return False
++        self._compute()
++        return (
++            self._unsupported is not None
++            and not self._unsupported[0]
++            and self._evidence.process_console_edge == (import_id, template_id)
++        )
++
 +    def failure(self) -> ParseFailure | None:
 +        self._compute()
 +        return self._failures[0] if self._failures else None
@@ -2482,7 +2585,7 @@ index 0000000000000000000000000000000000000000..78f36f3783cca509b29cbccf9dd057d1
 +        result.append((tuple(starts), tuple(ends)))
 +    return tuple(result)
 diff --git a/src/skillspector/javascript_tokens.py b/src/skillspector/javascript_tokens.py
-index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f304873dbff 100644
+index c22abc27a214947fdd276129fa7ae74926511524..49b7820db889dd6078645e2c7e07ec816f24bf18 100644
 --- a/src/skillspector/javascript_tokens.py
 +++ b/src/skillspector/javascript_tokens.py
 @@ -34,6 +34,7 @@ from skillspector.javascript_callables import (
@@ -2539,7 +2642,23 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
      if execution_node is not None:
          for node in templates:
              check_runtime()
-@@ -2020,7 +2029,21 @@ def javascript_template_spans(
+@@ -1963,6 +1972,15 @@ def javascript_template_spans(
+                 # Existing Node assertion proof owns this diagnostic argument,
+                 # even when an unrelated literal shell command shares the file.
+                 continue
++            if (
++                unresolved_executables is not None
++                and execution_node.type == "import_statement"
++                and _value_owner is not None
++                and _value_owner.proves_process_console_edge(execution_node.id, node.id)
++            ):
++                # Only the later result-to-console edge is resolved. The native
++                # process remains an execution surface; return no syntax spans.
++                continue
+             if unresolved_executables is not None and (
+                 any(child.type == "template_substitution" for child in node.named_children)
+                 or "$" in program.text(node)
+@@ -2020,7 +2038,21 @@ def javascript_template_spans(
                          markup = _exported_markup_field(program, templates, check_runtime)
                          if markup is not None:
                              generated_markup.append(markup)
@@ -2562,7 +2681,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
                  break
          return None
      if _has_unproven_assertion_template_call(content, projected, program, templates, check_runtime):
-@@ -2779,7 +2802,9 @@ def _implicit_template_callback(
+@@ -2779,7 +2811,9 @@ def _implicit_template_callback(
 
 
  def _has_shell_execution_call(
@@ -2573,7 +2692,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
  ) -> Node | None:
      scalar_identifiers = _scalar_template_identifiers(program, check_runtime)
      implicit: dict[int, Node] = {}
-@@ -2788,7 +2813,11 @@ def _has_shell_execution_call(
+@@ -2788,7 +2822,11 @@ def _has_shell_execution_call(
      private_calls, namespace_aliases = _private_callable_uses(program, check_runtime, implicit)
      ordinary_identifiers.update(private_calls)
      ordinary_identifiers.update(_promise_settlers(program, check_runtime))
@@ -2586,7 +2705,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
      owned_identifiers = scalar_identifiers | ordinary_identifiers | native_members
      owned_identifiers.update(_data_parameter_identifiers(program, check_runtime))
      owned_identifiers.update(_array_accumulator_identifiers(program, check_runtime))
-@@ -2918,6 +2947,7 @@ def _has_shell_execution_call(
+@@ -2918,6 +2956,7 @@ def _has_shell_execution_call(
                  or (
                      spelling.casefold() in _SHELL_EXECUTION_CALLS
                      and node.id not in owned_identifiers
@@ -2594,7 +2713,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
                  )
              ):
                  return node
-@@ -2961,6 +2991,7 @@ def _has_shell_execution_call(
+@@ -2961,6 +3000,7 @@ def _has_shell_execution_call(
                      origin.id in callable_ids
                      and name in uncertain_bindings
                      and origin.id not in ordinary_identifiers
@@ -2602,7 +2721,7 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
                  ):
                      return node
              elif origin.type in {"call_expression", "new_expression"}:
-@@ -2986,7 +3017,11 @@ def _has_shell_execution_call(
+@@ -2986,7 +3026,11 @@ def _has_shell_execution_call(
                      index = origin.child_by_field_name("index")
                      if index is None or index.type not in {"number", "null", "true", "false"}:
                          return node
@@ -2617,10 +2736,10 @@ index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f30
              # this does not claim interprocedural argument-flow analysis.
 diff --git a/src/skillspector/javascript_values.py b/src/skillspector/javascript_values.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11651dfd30
+index 0000000000000000000000000000000000000000..707ed3780ae64dc43ca09a214a0eafa8881e758a
 --- /dev/null
 +++ b/src/skillspector/javascript_values.py
-@@ -0,0 +1,1995 @@
+@@ -0,0 +1,2009 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""A deliberately small, closed value/use proof for JavaScript data strings.
@@ -2700,6 +2819,7 @@ index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11
 +    printed_calls: set[int] = field(default_factory=set)
 +    closed_calls: set[int] = field(default_factory=set)
 +    unused_reads: set[int] = field(default_factory=set)
++    process_console_edge: tuple[int, int] | None = None
 +    ownership_gap: bool = False
 +
 +
@@ -2710,6 +2830,9 @@ index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11
 +    Opaque-only mode grants no ranges and distinguishes actual unknown call
 +    arguments from an unobserved export, return or unused result.
 +    """
++    from skillspector.javascript_diagnostic_values import isolated_process_console_edge
++
++    process_edge = None if opaque_only else isolated_process_console_edge(nodes[0])
 +    definitions = defaultdict(list)
 +    references = defaultdict(list)
 +    imported = {}
@@ -2855,6 +2978,10 @@ index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11
 +            source = field(node, "source")
 +            module = text(source)[1:-1] if source is not None else ""
 +            supported = module in _NATIVE_MODULES and "\\" not in module
++            if process_edge is not None and node == process_edge[0]:
++                # Bind this name for the isolated positive proof only. This
++                # strict pass must return without granting any general roles.
++                supported = True
 +            if not supported and not opaque_only:
 +                return None
 +            stack = list(node.named_children)
@@ -4520,6 +4647,12 @@ index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11
 +                step=step,
 +            )
 +        return diagnostic_values.template_is_data(node)
++
++    if process_edge is not None:
++        imp, template = process_edge
++        if diagnostic_template_is_data(template):
++            evidence.process_console_edge = (imp.id, template.id)
++        return None  # child_process remains unsupported for general ownership
 +
 +    if not opaque_only and not unsafe_native:
 +        from skillspector.javascript_native_values import NativeValidatorValues
@@ -9584,6 +9717,76 @@ index 1bf18177beb9c513c29c4febb5abf8e3bd1e3564..661d3fc58e9eb95e98f84e4815dd4b56
      manifest: dict[str, object]
      manifest_version_source: ManifestVersionSource | None
      previous_manifest: dict[str, object] | None
+diff --git a/tests/nodes/analyzers/test_console_process_diagnostic.py b/tests/nodes/analyzers/test_console_process_diagnostic.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee688ca72283afd56689567333d4dd54b0440066
+--- /dev/null
++++ b/tests/nodes/analyzers/test_console_process_diagnostic.py
+@@ -0,0 +1,64 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""A native process's output is not an input to the earlier dispatch."""
++
++import pytest
++
++from skillspector.javascript_source import JavaScriptSourceOwnership
++from skillspector.javascript_tokens import _has_shell_execution_call, javascript_template_spans
++from skillspector.nodes.analyzers import static_patterns_tool_misuse as tool
++from skillspector.nodes.analyzers.static_runner import run_static_patterns_with_ledger
++
++IMPORT = 'import {spawnSync as check} from "node:child_process";'
++QUERY = 'const result = check("vnu", ["--format", "json", "input.html"], {encoding:"utf8"});'
++OUTPUT = "console.error(`stderr: ${result.stderr.trim()}`);"
++
++
++def inspect(source):
++    result = run_static_patterns_with_ledger(
++        {"components": ["report.mjs"], "file_cache": {"report.mjs": source}}, [tool]
++    )
++    [row] = result["inspection_ledger"]
++    return row, result["findings"]
++
++
++def test_receipt_resolves_only_the_console_edge_not_the_executable_or_its_source():
++    plain, plain_findings = inspect(IMPORT + QUERY)
++    assert plain["outcome"] == "completed" and not plain_findings
++    source = IMPORT + QUERY + OUTPUT
++    owner = JavaScriptSourceOwnership(source, lambda: None)
++    program = owner.program()
++    witness = _has_shell_execution_call(program, lambda: None, owner)
++    assert witness.type == "import_statement"  # not a new trusted child-process call
++    assert not owner.complete()
++    assert not owner.native_calls()[1]
++    unresolved = []
++    assert (
++        javascript_template_spans(
++            source, lambda: None, _value_owner=owner, unresolved_executables=unresolved
++        )
++        is None
++    )  # no template syntax, interpolation, or argv hidden from raw readers
++    assert unresolved == []
++    row, findings = inspect(source)
++    assert row["outcome"] == "completed" and not findings
++
++
++@pytest.mark.parametrize(
++    ("query", "output"),
++    [
++        (QUERY.replace('"input.html"', "inputFile"), OUTPUT),
++        (QUERY.replace('"vnu"', "validator"), OUTPUT),
++        (QUERY.replace('encoding:"utf8"', "encoding:encoding"), OUTPUT),
++        (QUERY.replace('["--format",', '[,"--format",'), OUTPUT),
++        (QUERY, OUTPUT + "formatReport(result);"),
++        (QUERY, "/* ordinary note */" * 260 + OUTPUT),
++        (QUERY, "console.error(`stderr: ${notes.message}`);"),
++        (QUERY, OUTPUT.replace("console.error", "reporter.error")),
++        (QUERY, OUTPUT + "console.log(`other: ${notes[key]}`);"),
++    ],
++)
++def test_unproved_inputs_effects_or_consumers_retain_the_original_diagnostic(query, output):
++    row, _ = inspect(IMPORT + query + output)
++    assert row["outcome"] == "partial"
++    assert row["parser_diagnostic"]["check"] == "command_string_runtime"
 diff --git a/tests/nodes/analyzers/test_constructed_value_coverage.py b/tests/nodes/analyzers/test_constructed_value_coverage.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..b0167da8dee00703d131c25eb0e02742c0bfd451
