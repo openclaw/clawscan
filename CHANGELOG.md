@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Upgrade the SkillSpector runtime to v2.13.7. A scanner budget that leaves a reference partially inspected no longer creates a HIGH `AE1` finding on its own; the report still records the gap.
+
 ## 0.4.0 - 2026-11-25
 
 **Highlights:** Update plugin scanning and evidence-only judging. Preserve scanner evidence and benchmark state. Include runtime fixes prepared for the unpublished 0.3.1 milestone.

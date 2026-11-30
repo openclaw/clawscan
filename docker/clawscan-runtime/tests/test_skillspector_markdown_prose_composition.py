@@ -37,8 +37,26 @@ def test_composed_prose_completes_without_changing_source_offsets(prose, newline
     assert report["findings"] == []
 
 
+def assert_unowned_without_independent_container_proof(source, offsets, monkeypatch):
+    def project():
+        return tool._markdown_shell_text(source, lambda: None, word_apostrophes=True)
+
+    actual = project()
+    masked = {i for i in offsets if actual[i] != "'"}
+    if masked:
+        # v2.13.7 additionally proves literal roles in complete list/quote
+        # paragraphs. Every newly masked byte needs that exact native proof.
+        ranges = tool.quoted_list_spans(source, lambda: None)
+        assert ranges is not None
+        assert all(actual[i] == " " and any(a <= i < b for a, b in ranges.lines) for i in masked)
+        with monkeypatch.context() as control:
+            control.setattr(tool, "quoted_list_spans", lambda *args: None)
+            actual = project()
+    assert all(actual[i] == "'" for i in offsets)
+
+
 @pytest.mark.parametrize("prose", PROSE)
-def test_lone_cr_keeps_exact_canonical_origins_without_granting_shell_line_break(prose):
+def test_lone_cr_keeps_exact_canonical_origins_without_granting_shell_line_break(prose, monkeypatch):
     from skillspector.markdown_tokens import MarkdownCodeSpanClosers
 
     source = ("# Résumé — 比較\n\n" + prose + TAIL).replace("\n", "\r")
@@ -47,8 +65,7 @@ def test_lone_cr_keeps_exact_canonical_origins_without_granting_shell_line_break
     ).prose_apostrophe_offsets()
     assert offsets
     assert all(source[i] == "'" for i in offsets)
-    projected = tool._markdown_shell_text(source, lambda: None, word_apostrophes=True)
-    assert all(projected[i] == "'" for i in offsets)
+    assert_unowned_without_independent_container_proof(source, offsets, monkeypatch)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r", "\u2028"])
@@ -99,13 +116,12 @@ def test_composed_prose_retains_original_threat_locations(prose, before):
         "## Observe $CMD and the route's `field`\n\n",
     ],
 )
-def test_ambiguous_and_nonprose_contexts_keep_their_apostrophe(source):
+def test_ambiguous_and_nonprose_contexts_keep_their_apostrophe(source, monkeypatch):
     source += TAIL
-    projected = tool._markdown_shell_text(source, lambda: None, word_apostrophes=True)
     apostrophe = source.index("route") + len("route")
     if source[apostrophe] == "\\":
         apostrophe += 1
-    assert projected[apostrophe] == "'"
+    assert_unowned_without_independent_container_proof(source, {apostrophe}, monkeypatch)
 
 
 @pytest.mark.parametrize(
@@ -130,7 +146,7 @@ def test_existing_shell_words_keep_precedence_over_prose_ownership(source):
 
 
 @pytest.mark.parametrize("prose", PROSE)
-def test_composition_needs_complete_markdown_context(prose):
+def test_composition_needs_complete_markdown_context(prose, monkeypatch):
     source = prose + TAIL
     fragment = tool._markdown_shell_text(
         source, lambda: None, word_apostrophes=True, complete_context=False
@@ -138,6 +154,14 @@ def test_composition_needs_complete_markdown_context(prose):
     assert all(fragment[i] == "'" for i, char in enumerate(source) if char == "'")
     # In a shell, a heading beginning with '#' is already a complete comment.
     if not prose.startswith("#"):
+        if not tool.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell"):
+            # The shell can now bound its own matched apostrophes without
+            # treating either as prose. Without that evidence the limit remains.
+            quotes = [i for i, c in enumerate(source) if c == "'"]
+            assert len(quotes) == 2
+            limits = tool._shell_quoted_candidate_limits(source, lambda: None)
+            assert limits and all(quotes[0] < start < end == quotes[1] for start, end in limits.items())
+            monkeypatch.setattr(tool, "_shell_quoted_candidate_limits", lambda *args, **kwargs: {})
         assert tool.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell")
         assert tool.has_bounded_parse_exhaustion(
             source, lambda: None, file_type="markdown", complete_context=False

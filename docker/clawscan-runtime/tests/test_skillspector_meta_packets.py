@@ -210,7 +210,9 @@ def test_packet_bounds_include_metadata_utf8_and_finding_response_work():
         state["llm_file_cache"],
         state["findings"],
         metadata_text=metadata,
+        pack_reviews=True,
     )
+    assert any(request.members for request in requests), "exercise the real packet planner"
     members = [member for request in requests for member in request.members or (request,)]
     assert [(member.file_path, member.content) for member in members] == list(
         state["llm_file_cache"].items()
@@ -290,7 +292,7 @@ def test_finding_heavy_source_is_not_combined_into_an_oversized_response():
     ):
         analyzer = LLMMetaAnalyzer("gpt-6.1-sol")
     requests = analyzer.get_batches(
-        list(state["llm_file_cache"]), state["llm_file_cache"], state["findings"]
+        list(state["llm_file_cache"]), state["llm_file_cache"], state["findings"], pack_reviews=True
     )
     assert len(requests) == 2
     assert not any(request.members for request in requests)
@@ -462,6 +464,7 @@ def test_fragment_actual_meta_planner_packet_and_single_prompt_identify_source_c
         ["synthetic.js", "other.js"],
         {"synthetic.js": "x" * 100000, "other.js": "const safe=1;"},
         [f, other],
+        pack_reviews=True,
     )
     packets = [
         b
