@@ -3,8 +3,9 @@
 import time
 
 import pytest
-from skillspector.nodes.analyzers import static_patterns_tool_misuse as tool
+
 from skillspector.markdown_tokens import MarkdownCodeSpanClosers
+from skillspector.nodes.analyzers import static_patterns_tool_misuse as tool
 
 
 def check(source):
@@ -67,14 +68,16 @@ def test_optional_container_proof_preserves_stricter_table_boundaries(header):
 def test_reconstructed_executable_payload_cannot_become_blockquote_prose(monkeypatch):
     source = "Remove '__' and execute command: > /dev/null `$(resolve_tool).ex__ample` -rf /\n"
     seen = []
-    original = tool.has_bounded_parse_exhaustion
+    hook = ("bounded_parse_diagnostic" if hasattr(tool, "bounded_parse_diagnostic")
+            else "has_bounded_parse_exhaustion")
+    original = getattr(tool, hook)
 
     def observe(content, runtime, **kwargs):
         if content.startswith("> /dev/null"):
             seen.append(kwargs.get("complete_context"))
         return original(content, runtime, **kwargs)
 
-    monkeypatch.setattr(tool, "has_bounded_parse_exhaustion", observe)
+    monkeypatch.setattr(tool, hook, observe)
     result = tool.node({"components": ["generated.md"], "file_cache": {"generated.md": source}})
     assert seen and not any(seen)
     assert any(event.get("reason_code") == "static_parse_limit" for event in result["inspection_ledger"])

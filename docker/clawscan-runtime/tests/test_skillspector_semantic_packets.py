@@ -149,10 +149,15 @@ def test_packet_planning_respects_the_shared_deadline():
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_actual_request_uses_the_packet_response_contract(monkeypatch, asynchronous):
-    analyzer = planner()
-    analyzer._usage_collector = object()
+    # Construct the real request path, including fallback selection and the
+    # thread-safe request ordinal; only transport boundaries are replaced.
+    monkeypatch.setattr(base, "get_chat_model", lambda **kwargs: "generated-model")
+    monkeypatch.setattr(base, "get_max_input_tokens", lambda model: 96000)
+    monkeypatch.setattr(base, "new_inference_usage_collector", lambda **kwargs: object())
+    monkeypatch.setattr(LLMAnalyzerBase, "_bind_structured_output", lambda *args: "single-schema")
+    analyzer = LLMAnalyzerBase("Generated security audit fixture.", "fixture", pack_files=True)
     seen = []
-    analyzer._model_for_call = lambda: ("generated-model", "single-schema")
+    requests = []
 
     def bind(llm, schema):
         seen.append((llm, schema))
@@ -163,6 +168,7 @@ def test_actual_request_uses_the_packet_response_contract(monkeypatch, asynchron
 
     def invoke(model, prompt, usage):
         assert model == "packet-schema"
+        requests.append(prompt)
         return result
 
     async def ainvoke(model, prompt, usage):
@@ -177,6 +183,7 @@ def test_actual_request_uses_the_packet_response_contract(monkeypatch, asynchron
         returned, findings = analyzer._invoke_batch(batch, analyzer.build_prompt(batch))
     assert returned is batch and findings == []
     assert seen == [("generated-model", SemanticPacketResult)]
+    assert requests == [analyzer.build_prompt(batch)]
 
 
 def test_overlapping_native_chunks_preserve_one_original_finding_origin():

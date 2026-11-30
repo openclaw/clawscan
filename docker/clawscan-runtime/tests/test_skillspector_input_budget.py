@@ -733,8 +733,14 @@ def test_two_failed_fragments_have_unique_terminal_accounting(
         for row in completeness["ledger_exceptions"]
     )
     terminal = [event for event in events if event["record_type"] == "work_item"]
-    assert len({event["work_id"] for event in terminal}) == len(terminal)
-    assert len(status["planned_work"]) == 1
+    assert len(terminal) == 1
+    # A failure after recovery is also an accountable SYSTEM fact in 2.13.7,
+    # not a second terminal result for the same source line.
+    planned = [target["work_id"] for target in status["planned_work"]]
+    accountable = [event["work_id"] for event in events if event["record_type"] != "scope_boundary"]
+    assert sorted(planned) == sorted(accountable)
+    assert len(planned) == len(set(planned))
+    assert planned.count(terminal[0]["work_id"]) == 1
     expected_fatal = LedgerReason.LLM_BATCH_FAILED in reasons
     assert completeness["execution_successful"] is not expected_fatal
     assert status["status"] == ("failed" if expected_fatal else "degraded")

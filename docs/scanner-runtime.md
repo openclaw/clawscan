@@ -73,8 +73,8 @@ profile shadows the bundled profile completely, including these defaults.
 
 ## Pinned integrations
 
-The runtime builds NVIDIA SkillSpector from
-`95a52d89fa16f608f0b18ccee76b0918ea4b7eef` and Tencent Zhuque Lab's
+The runtime builds [NVIDIA SkillSpector v2.13.7](https://github.com/NVIDIA/SkillSpector/releases/tag/v2.13.7) from
+`c323ad4c43e3c8f2de051572cc25b2711d11e648` and Tencent Zhuque Lab's
 [AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) skill scanner from
 `a5c5a72c2e5b88fc6e5b27e0c86110943c4d350b`. Latest upstream was inspected before
 selecting these revisions. Both still use Chat Completions by default. The PyPI
@@ -97,8 +97,13 @@ without a reasoning-effort or service-tier control and receives the model and
 endpoint as explicit `-m`/`-u` flags. Only the top-level package is pinned; its
 dependencies resolve at build time.
 
-The small patches under `docker/clawscan-runtime/patches/` are owned integration
-fixes, not a new ClawScan model-provider framework:
+The pinned release and ClawScan patches under `docker/clawscan-runtime/patches/`
+together provide these runtime contracts:
+
+- A scanner-budget-only gap on a resolved reference stays **partial** and retains
+  the reason in the inspection ledger; it does not create a HIGH `AE1` finding.
+  A content-driven inspection limitation or failed inventory still produces the
+  finding ([NVIDIA #983](https://github.com/NVIDIA/SkillSpector/pull/983)).
 
 - SkillSpector selects LangChain's maintained `use_responses_api=True` path for
   exact `gpt-6.1-sol`, including tool calls, tool results and structured output.
@@ -109,8 +114,12 @@ fixes, not a new ClawScan model-provider framework:
   inspection ledger and failed-batch accounting remain unchanged. This does not
   establish that a particular production timeout was caused by serialization;
   that requires its terminal scanner report and controlled runtime evidence.
-- SkillSpector's MCP purpose check keeps its 64-batch LLM ceiling separate from
-  bounded source applicability checks. Reaching 64 batches does not by itself
+- The runtime sets `SKILLSPECTOR_TP4_MAX_BATCHES=64` and
+  `SKILLSPECTOR_TP4_BOUNDED_APPLICABILITY=1` to keep the MCP purpose check's
+  LLM ceiling separate from bounded source applicability checks. It also keeps
+  `SKILLSPECTOR_MAX_WORKFLOW_SECONDS=600` as the scanner's default. Host
+  installations that don't inherit the Docker environment should set the same
+  values unless intentionally overriding them. Reaching 64 batches does not by itself
   make subsequent fully examined prose incomplete. Additional applicable code
   still produces an `output_limit`; file, byte, artifact and runtime limits
   remain enforced. This is not evidence that production inspection gaps closed.
