@@ -1,4 +1,6 @@
 """Inert source fixtures: parse/scan only, never execute their shell content."""
+import inspect
+
 import pytest
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tool
 from skillspector import shell_source
@@ -136,7 +138,18 @@ CASES={'bash-lf-positive': {'content': '```bash\necho "${VALUE}"\n```\n',
 @pytest.mark.parametrize('name',list(CASES))
 def test_context_contract(name):
     item=CASES[name];text=item['content'];ranges=[]
-    projected=tool._markdown_shell_text(text,lambda:None,shell_fence_ranges=ranges)
+    # v2.13.7 separates verbatim ranges used to inspect a fence from the
+    # stronger receipt needed before its shell quote offsets may be exported.
+    options = {}
+    if "require_quote_receipt" in inspect.signature(tool._markdown_shell_text).parameters:
+        options["require_quote_receipt"] = True
+        if name == "two-space-fence":
+            verbatim = []
+            tool._markdown_shell_text(text, lambda: None, shell_fence_ranges=verbatim)
+            assert len(verbatim) == 1
+            start, end = verbatim[0]
+            assert text[start:end] == 'echo "${VALUE}"\n'
+    projected=tool._markdown_shell_text(text,lambda:None,shell_fence_ranges=ranges,**options)
     assert bool(ranges)==item['expectedBashBodyReceipt'], (name,ranges)
     for start,end in ranges:
         assert text[start:end]==projected[start:end]

@@ -259,6 +259,102 @@ index e448bc3d78e21dc83e91af7fbdff80aab4059800..f3d365a208031e5cb89b173645d15f78
      if check_runtime is not None:
          check_runtime()
      raw = SecurityTextView("raw", text)
+diff --git a/src/skillspector/bash_syntax.py b/src/skillspector/bash_syntax.py
+index ef143b1554db44a806cc96850345f2a3ff604048..d9fbc551ade1afae0e801aa80329aadd79093ca3 100644
+--- a/src/skillspector/bash_syntax.py
++++ b/src/skillspector/bash_syntax.py
+@@ -86,6 +86,91 @@ def complete_shell_fences(
+     return tuple(proven)
+
+
++def literal_output_quote_closers(content: str, check_runtime: Callable[[], None]) -> set[int]:
++    """Prove only quote ends in complete, literal-only shell output scripts.
++
++    The compact native tree can cover long tables of status messages without
++    serializing an entire Bash AST. This independent grammar grants no command
++    candidate limits, expansion ownership, or knowledge of runtime output.
++    """
++    check_runtime()
++    if len(content) > 1_000_000 or any(ch in content for ch in ("$", "`", "\\", "\r", "\0")):
++        return set()
++    deadline = time.monotonic() + 1.0
++    try:
++        raw = content.encode()
++        if len(raw) > 1_000_000:
++            return set()
++        tree = _tree(raw, deadline)
++    except (UnicodeError, ValueError, TypeError, OverflowError):
++        return set()
++    if tree is None or time.monotonic() >= deadline:
++        return set()
++    root = tree.root_node
++    if (
++        root.type != "program"
++        or root.has_error
++        or root.end_byte != len(raw)
++        or root.child_count > 100_000
++    ):
++        return set()
++    previous = 0
++    ends = []
++    remaining = 100_000
++    for i, stmt in enumerate(root.children):
++        if i % 128 == 0:
++            check_runtime()
++            if time.monotonic() >= deadline:
++                return set()
++        if raw[previous : stmt.start_byte].strip(b" \t\n"):
++            return set()
++        previous = stmt.end_byte
++        remaining -= 1 + stmt.child_count
++        if remaining < 0:
++            return set()
++        if stmt.type == "comment":
++            continue
++        if stmt.type != "command" or not 1 <= stmt.child_count <= 64:
++            return set()
++        head, *args = stmt.children
++        if head.type != "command_name" or raw[head.start_byte : head.end_byte] not in {
++            b":",
++            b"echo",
++            b"printf",
++        }:
++            return set()
++        for arg in args:
++            if arg.type == "raw_string":
++                quote = b"'"
++            elif (
++                arg.type == "string"
++                and arg.child_count <= 3
++                and all(part.type in {'"', "string_content"} for part in arg.children)
++            ):
++                quote = b'"'
++            else:
++                return set()
++            lo, hi = arg.start_byte, arg.end_byte
++            if not lo + 1 < hi or raw[lo : lo + 1] != quote or raw[hi - 1 : hi] != quote:
++                return set()
++            ends.append(hi - 1)
++    if raw[previous:].strip(b" \t\n"):
++        return set()
++    # Each byte is decoded at most once; never treat UTF-8 offsets as Python
++    # characters or allocate a file-sized coordinate map for comment padding.
++    char = prev = 0
++    result = set()
++    for i, end in enumerate(ends):
++        if not i % 512:
++            check_runtime()
++            if time.monotonic() >= deadline:
++                return set()
++        char += len(raw[prev:end].decode())
++        prev = end
++        result.add(char)
++    return result
++
++
+ def _arithmetic_base_markers(
+     root: Node, source: bytes, check_runtime: Callable[[], None]
+ ) -> list[tuple[int, int]]:
 diff --git a/src/skillspector/csv_tokens.py b/src/skillspector/csv_tokens.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..df398a09aadacc666e70cd07c4f26ff90376a99c
@@ -589,10 +685,10 @@ index 87fc10816a15a3a573876f2b11da38896847755c..0fddb9626e5e67a839a6f45228afbf1d
      if tree is None or time.monotonic() >= deadline:
 diff --git a/src/skillspector/javascript_diagnostic_values.py b/src/skillspector/javascript_diagnostic_values.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d55a8b7fee59a0bc32bcc590d9850194337e0611
+index 0000000000000000000000000000000000000000..3bb92036b3849d1439dd0ffb1f1703abce8414a8
 --- /dev/null
 +++ b/src/skillspector/javascript_diagnostic_values.py
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,525 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Scalar provenance for a template's own native console consumer.
@@ -602,6 +698,144 @@ index 0000000000000000000000000000000000000000..d55a8b7fee59a0bc32bcc590d9850194
 +"""
 +
 +from skillspector.javascript_native_values import NativeValidatorValues
++
++
++def unowned_input_console_templates(program, check_runtime, data_results, printed_calls):
++    """Identify a direct output of external inputs, not a source-owned construction.
++
++    This is a destination fact only. It grants no literal/coercion ownership.
++    The caller still runs the independent execution reader on the entire tree.
++    An unknown call, write, import or binding cannot establish console identity.
++    """
++    console_refs = []
++    substitutions, other_uses = set(), set()
++    for node in program.nodes:
++        check_runtime()
++        if node.type in {
++            "identifier",
++            "shorthand_property_identifier",
++            "shorthand_property_identifier_pattern",
++        }:
++            name = program.text(node)
++            if "\\" in name:
++                return set()
++            if name == "console":
++                console_refs.append(node)
++            if node.parent is not None and node.parent.type == "template_substitution":
++                substitutions.add(name)
++            else:
++                other_uses.add(name)
++    # A name may occur in several independent templates; no occurrence may
++    # define, mutate, alias, or import the value. Index once within the budget.
++    template_only = substitutions - other_uses
++    outputs = set()
++    for console in console_refs:
++        check_runtime()
++        member = console.parent
++        call = member.parent if member is not None else None
++        if not (
++            member is not None
++            and member.type == "member_expression"
++            and member.child_by_field_name("object") == console
++            and member.child_by_field_name("optional_chain") is None
++            and (prop := member.child_by_field_name("property")) is not None
++            and program.text(prop) in {"log", "error"}
++            and call is not None
++            and call.type == "call_expression"
++            and call.child_by_field_name("function") == member
++            and call.child_by_field_name("optional_chain") is None
++            and call.parent is not None
++            and call.parent.type == "expression_statement"
++            and call.parent.parent == program.root_node
++        ):
++            return set()
++        outputs.add(call.id)
++    if not outputs:
++        return set()
++    safe = set()
++    result_arguments = set()
++    pending = list(program.root_node.named_children)
++    while pending:
++        check_runtime()
++        node = pending.pop()
++        t = node.type
++        if t == "import_statement":
++            source = node.child_by_field_name("source")
++            if source is None or program.text(source).strip("\"'") not in {"node:path", "path"}:
++                return set()
++            continue
++        if t == "export_statement" and any(
++            child.type == "function_declaration" for child in node.named_children
++        ):
++            continue
++        if t == "function_declaration" or (
++            t == "arrow_function"
++            and node.parent is not None
++            and node.parent.type == "variable_declarator"
++        ):
++            # Defining an ordinary function does not evaluate its body.
++            # A subsequent invocation must still pass the call checks below.
++            continue
++        if t == "call_expression":
++            args = node.child_by_field_name("arguments")
++            if args is None or args.type != "arguments":
++                return set()
++            values = [a for a in args.named_children if a.type != "comment"]
++            if node.id in outputs:
++                if len(outputs) == 1 and len(values) == 1 and values[0].type == "call_expression":
++                    # The single top-level output resolves its native receiver
++                    # before evaluating this argument. Its evaluation still
++                    # receives independent checks; no other call is certified.
++                    result_arguments.add(values[0].id)
++                    continue
++                if len(values) != 1 or values[0].type != "template_string":
++                    return set()
++                template = values[0]
++                for part in template.named_children:
++                    check_runtime()
++                    if part.type in {"string_fragment", "escape_sequence"}:
++                        continue
++                    if part.type != "template_substitution" or part.named_child_count != 1:
++                        return set()
++                    value = part.named_children[0]
++                    if value.type in {"number", "string", "true", "false", "null"}:
++                        continue
++                    # No source definition, mutation, alias or authored value
++                    # to follow into this diagnostic. Do not infer a JS type.
++                    if value.type != "identifier" or program.text(value) not in template_only:
++                        return set()
++                safe.add(template.id)
++                continue
++            if node.id not in data_results:
++                return set()
++            # The certified native target is not an arbitrary dispatcher;
++            # evaluate every argument, including nested calls, independently.
++            pending.extend(values)
++            continue
++        if t not in {
++            "comment",
++            "lexical_declaration",
++            "variable_declarator",
++            "expression_statement",
++            "identifier",
++            "property_identifier",
++            "string",
++            "string_fragment",
++            "escape_sequence",
++            "number",
++            "true",
++            "false",
++            "null",
++            "regex",
++            "regex_pattern",
++            "regex_flags",
++            "template_string",
++            "template_substitution",
++        }:
++            return set()
++        pending.extend(node.named_children)
++    printed_calls.update(result_arguments)
++    return safe
 +
 +
 +class DiagnosticTemplateValues(NativeValidatorValues):
@@ -980,6 +1214,89 @@ index 0000000000000000000000000000000000000000..d55a8b7fee59a0bc32bcc590d9850194
 +            ("ambient", "console.log"),
 +            ("ambient", "console.error"),
 +        } and self.kind(node) == ("string",)
+diff --git a/src/skillspector/javascript_native_calls.py b/src/skillspector/javascript_native_calls.py
+index c0b0c7910a48cba4ea9fa1469aa10386159e4ed7..86011b251f5033a83b0be6b1489e38898bf67e1c 100644
+--- a/src/skillspector/javascript_native_calls.py
++++ b/src/skillspector/javascript_native_calls.py
+@@ -75,6 +75,7 @@ def _local_regex_arguments(
+     constructors: list[Node],
+     exec_members: set[int],
+     check_runtime: Callable[[], None],
++    pattern_values: set[int],
+ ) -> bool:
+     """Bound the uses of other RegExp literals before trusting a shared prototype."""
+     if not literals and not constructors:
+@@ -277,6 +278,7 @@ def _local_regex_arguments(
+             value, description = args.named_children
+             if not literal_string_sum(value) or description.type != "string":
+                 return False
++            pattern_values.add(value.id)
+         scope = lexical_scope(binding)
+         for ref in uses(program.text(binding)):
+             if not in_scope(ref, scope):
+@@ -432,7 +434,11 @@ def _local_regex_arguments(
+
+
+ def _ordinary_native_calls(
+-    program: JavaScriptProgram, check_runtime: Callable[[], None]
++    program: JavaScriptProgram,
++    check_runtime: Callable[[], None],
++    *,
++    data_results: set[int] | None = None,
++    pattern_values: set[int] | None = None,
+ ) -> tuple[set[int], set[int], set[int]]:
+     """Prove direct native calls without granting ownership to escaped methods.
+
+@@ -755,6 +761,7 @@ def _ordinary_native_calls(
+             regexp_prototype_unproven = True
+     owned: set[int] = set()
+     native_calls: set[int] = set()
++    checked_patterns: set[int] = set()
+     if intrinsic_override:
+         regex_calls.clear()
+     if (
+@@ -767,10 +774,15 @@ def _ordinary_native_calls(
+             regex_constructors,
+             {member.id for member in local_regex_calls},
+             check_runtime,
++            checked_patterns,
+         )
+     ):
+         regex_calls.extend(local_regex_calls)
++        if pattern_values is not None:
++            pattern_values.update(checked_patterns)
+     for member in regex_calls:
++        if data_results is not None:
++            data_results.add(member.parent.id)
+         owned.add(member.id)
+         property_node = member.child_by_field_name("property")
+         if property_node is not None:
+@@ -778,6 +790,7 @@ def _ordinary_native_calls(
+     rejected: set[str] = set()
+     module_calls: dict[str, set[int]] = {}
+     module_identifiers: dict[str, set[int]] = {}
++    string_path_results: set[int] = set()
+     for name, (binding, family, imported_name, namespace) in bindings.items():
+         calls: set[int] = set()
+         identifiers = {binding.id}
+@@ -812,6 +825,8 @@ def _ordinary_native_calls(
+                 calls.add(call.id)
+             elif family == "path":
+                 calls.add(call.id)
++                if selected_method != "format":  # format reads an object's properties.
++                    string_path_results.add(call.id)
+             elif selected_method in _FS_PATH_METHODS:
+                 # Exempt only the first argument when checking imported callables.
+                 # Nested calls and all other arguments keep their own analysis.
+@@ -833,6 +848,8 @@ def _ordinary_native_calls(
+                 owned.update(process_import_ids)
+             if family in {"path", "child_process"}:
+                 native_calls.update(calls)
++                if family == "path" and data_results is not None:
++                    data_results.update(calls & string_path_results)
+             else:
+                 native_paths.update(calls)
+             owned.update(module_identifiers[family])
 diff --git a/src/skillspector/javascript_native_values.py b/src/skillspector/javascript_native_values.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..72111203d326cd01db5ebb624cb0f28b502a3e2b
@@ -1925,10 +2242,10 @@ index 0000000000000000000000000000000000000000..72111203d326cd01db5ebb624cb0f28b
 +        return None
 diff --git a/src/skillspector/javascript_source.py b/src/skillspector/javascript_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0d8ac81c0
+index 0000000000000000000000000000000000000000..78f36f3783cca509b29cbccf9dd057d14336d3c0
 --- /dev/null
 +++ b/src/skillspector/javascript_source.py
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,235 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Bounded syntax ownership after a closed JavaScript value/use proof.
@@ -1945,9 +2262,12 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +
 +from skillspector.inspection_ledger import StaticParserDiagnostic
 +from skillspector.javascript_ast import JavaScriptProgram, ParseFailure, parse_javascript_source
++from skillspector.javascript_diagnostic_values import unowned_input_console_templates
++from skillspector.javascript_native_calls import _ordinary_native_calls
 +from skillspector.javascript_values import (
 +    OwnershipBudgetExceededError,
 +    UnsupportedValueSyntaxError,
++    ValueUseEvidence,
 +    data_literal_ranges,
 +)
 +
@@ -1968,6 +2288,8 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +        self._spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 +        self._literals: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 +        self._unsupported: tuple[tuple[int, ...], tuple[int, ...]] | None = None
++        self._native_calls: tuple[set[int], set[int], set[int]] | None = None
++        self._evidence = ValueUseEvidence()
 +        self._computed = False
 +        self._parsed = False
 +        self._program: JavaScriptProgram | None = None
@@ -1986,11 +2308,36 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +            self._parsed = True
 +        return self._program
 +
++    def native_calls(self):
++        """Share v2.13.7's binding-checked native roles on this exact tree."""
++        program = self.program()
++        if self._native_calls is None and program is not None:
++            self._native_calls = _ordinary_native_calls(
++                program,
++                self._check_runtime,
++                data_results=self._evidence.data_results,
++                pattern_values=self._evidence.pattern_values,
++            )
++            self._evidence.path_arguments = self._native_calls[2]
++        return self._native_calls
++
++    def closed_call(self, node_id: int) -> bool:
++        return self.complete() and node_id in self._evidence.closed_calls
++
++    def unused_read(self, node_id: int) -> bool:
++        return self.complete() and node_id in self._evidence.unused_reads
++
 +    def _compute(self):
 +        if not self._computed:
 +            program = self.program()
++            self.native_calls()
 +            result = (
-+                _source_spans(program, self._check_runtime, self._failures)
++                _source_spans(
++                    program,
++                    self._check_runtime,
++                    self._failures,
++                    self._evidence,
++                )
 +                if program is not None
 +                else None
 +            )
@@ -2022,7 +2369,11 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +
 +    def complete(self) -> bool:
 +        self._compute()
-+        return self._unsupported is not None and not self._unsupported[0]
++        return (
++            self._unsupported is not None
++            and not self._unsupported[0]
++            and not self._evidence.ownership_gap
++        )
 +
 +    def failure(self) -> ParseFailure | None:
 +        self._compute()
@@ -2036,7 +2387,10 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +
 +
 +def _source_spans(
-+    program: JavaScriptProgram, check_runtime: Callable[[], None], failures: list[ParseFailure]
++    program: JavaScriptProgram,
++    check_runtime: Callable[[], None],
++    failures: list[ParseFailure],
++    evidence: ValueUseEvidence,
 +) -> (
 +    tuple[
 +        tuple[tuple[int, ...], tuple[int, ...]],
@@ -2074,7 +2428,10 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +            comments.append((start, end))
 +        pending.extend((child, depth + 1, node) for child in node.children)
 +    try:
-+        proof = data_literal_ranges(data, nodes, parents, check_runtime)
++        evidence.external_outputs = unowned_input_console_templates(
++            program, check_runtime, evidence.data_results, evidence.printed_calls
++        )
++        proof = data_literal_ranges(data, nodes, parents, check_runtime, evidence=evidence)
 +    except OwnershipBudgetExceededError:
 +        failures.append("resource_limit")
 +        return None
@@ -2087,7 +2444,10 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +        # unsupported imports and unobserved exports alone add no opacity.
 +        comments = []
 +        try:
-+            fallback = data_literal_ranges(data, nodes, parents, check_runtime, opaque_only=True)
++            evidence.ownership_gap = True
++            fallback = data_literal_ranges(
++                data, nodes, parents, check_runtime, opaque_only=True, evidence=evidence
++            )
 +        except OwnershipBudgetExceededError:
 +            failures.append("resource_limit")
 +            return None
@@ -2122,18 +2482,27 @@ index 0000000000000000000000000000000000000000..24eedd81569f730a6b0b2190495e67e0
 +        result.append((tuple(starts), tuple(ends)))
 +    return tuple(result)
 diff --git a/src/skillspector/javascript_tokens.py b/src/skillspector/javascript_tokens.py
-index c22abc27a214947fdd276129fa7ae74926511524..ca44307ac719bb7876201e62f4bea3676dd09380 100644
+index c22abc27a214947fdd276129fa7ae74926511524..f9542c0501b70902823c9ddf5ab68f304873dbff 100644
 --- a/src/skillspector/javascript_tokens.py
 +++ b/src/skillspector/javascript_tokens.py
-@@ -1919,6 +1919,7 @@ def javascript_template_spans(
+@@ -34,6 +34,7 @@ from skillspector.javascript_callables import (
+     _written_script_field,
+ )
+ from skillspector.javascript_native_calls import _dynamic_process_call, _ordinary_native_calls
++from skillspector.javascript_source import JavaScriptSourceOwnership
+
+ _MAX_SOURCE_CHARS = 1_000_000
+ _MAX_TOKENS = 100_000
+@@ -1919,6 +1920,8 @@ def javascript_template_spans(
      parse_failures: list[ParseFailure] | None = None,
      regex_literals: list[tuple[int, int]] | None = None,
      generated_markup: list[tuple[int, int]] | None = None,
-+    _javascript_program: JavaScriptProgram | None = None,
++    _value_owner: JavaScriptSourceOwnership | None = None,
++    _execution_spans: list[tuple[int, int]] | None = None,
  ) -> JavaScriptTemplateSpans | None:
      """Prove host delimiters while retaining unresolved executable templates.
 
-@@ -1929,9 +1930,14 @@ def javascript_template_spans(
+@@ -1929,9 +1932,15 @@ def javascript_template_spans(
      """
      if "`" not in content:
          return None
@@ -2143,20 +2512,115 @@ index c22abc27a214947fdd276129fa7ae74926511524..ca44307ac719bb7876201e62f4bea367
 +    # The complete JavaScript value proof can supply this exact native parse.
 +    # If its tighter limits refused the input, retain our own diagnostics and
 +    # dialect limits instead of treating that refusal as an empty template set.
-+    program = _javascript_program
++    program = _value_owner.program() if _value_owner is not None else None
 +    if program is None or program.content is not content or dialect != "javascript":
++        _value_owner = None
 +        program = parse_javascript_source(
 +            content, check_runtime, dialect=dialect, failures=parse_failures
 +        )
      if program is None:
          if unresolved_executables is not None:
              unresolved_executables.append(content.index("`"))
+@@ -1941,7 +1950,7 @@ def javascript_template_spans(
+     if regex_literals is not None and any(node.type == "regex" for node in program.nodes):
+         # A lexical boundary cannot replace unresolved behavior. Apply the
+         # existing execution barrier even when the source has no templates.
+-        execution_node = _has_shell_execution_call(program, check_runtime)
++        execution_node = _has_shell_execution_call(program, check_runtime, _value_owner)
+         checked_execution = True
+         if execution_node is None:
+             regex_literals.extend(_plain_regex_value_spans(program, check_runtime))
+@@ -1954,7 +1963,7 @@ def javascript_template_spans(
+         else content
+     )
+     if not checked_execution:
+-        execution_node = _has_shell_execution_call(program, check_runtime)
++        execution_node = _has_shell_execution_call(program, check_runtime, _value_owner)
+     if execution_node is not None:
+         for node in templates:
+             check_runtime()
+@@ -2020,7 +2029,21 @@ def javascript_template_spans(
+                         markup = _exported_markup_field(program, templates, check_runtime)
+                         if markup is not None:
+                             generated_markup.append(markup)
+-                unresolved_executables.append(program.span(witness or execution_node)[0])
++                extent = program.span(witness or execution_node)
++                unresolved_executables.append(extent[0])
++                if _execution_spans is not None:
++                    # A witness may name the callee itself. Its direct
++                    # arguments describe the same unresolved command, not an
++                    # independent opaque construction elsewhere in the file.
++                    target = witness or execution_node
++                    call = target.parent
++                    if (
++                        call is not None
++                        and call.type == "call_expression"
++                        and call.child_by_field_name("function") == target
++                    ):
++                        extent = program.span(call)
++                    _execution_spans.append(extent)
+                 break
+         return None
+     if _has_unproven_assertion_template_call(content, projected, program, templates, check_runtime):
+@@ -2779,7 +2802,9 @@ def _implicit_template_callback(
+
+
+ def _has_shell_execution_call(
+-    program: JavaScriptProgram, check_runtime: Callable[[], None]
++    program: JavaScriptProgram,
++    check_runtime: Callable[[], None],
++    value_owner: JavaScriptSourceOwnership | None = None,
+ ) -> Node | None:
+     scalar_identifiers = _scalar_template_identifiers(program, check_runtime)
+     implicit: dict[int, Node] = {}
+@@ -2788,7 +2813,11 @@ def _has_shell_execution_call(
+     private_calls, namespace_aliases = _private_callable_uses(program, check_runtime, implicit)
+     ordinary_identifiers.update(private_calls)
+     ordinary_identifiers.update(_promise_settlers(program, check_runtime))
+-    native_members, native_calls, native_paths = _ordinary_native_calls(program, check_runtime)
++    native_members, native_calls, native_paths = (
++        value_owner.native_calls()
++        if value_owner is not None
++        else _ordinary_native_calls(program, check_runtime)
++    )
+     owned_identifiers = scalar_identifiers | ordinary_identifiers | native_members
+     owned_identifiers.update(_data_parameter_identifiers(program, check_runtime))
+     owned_identifiers.update(_array_accumulator_identifiers(program, check_runtime))
+@@ -2918,6 +2947,7 @@ def _has_shell_execution_call(
+                 or (
+                     spelling.casefold() in _SHELL_EXECUTION_CALLS
+                     and node.id not in owned_identifiers
++                    and not (value_owner is not None and value_owner.unused_read(node.id))
+                 )
+             ):
+                 return node
+@@ -2961,6 +2991,7 @@ def _has_shell_execution_call(
+                     origin.id in callable_ids
+                     and name in uncertain_bindings
+                     and origin.id not in ordinary_identifiers
++                    and not (value_owner is not None and value_owner.closed_call(node.id))
+                 ):
+                     return node
+             elif origin.type in {"call_expression", "new_expression"}:
+@@ -2986,7 +3017,11 @@ def _has_shell_execution_call(
+                     index = origin.child_by_field_name("index")
+                     if index is None or index.type not in {"number", "null", "true", "false"}:
+                         return node
+-        if selected_names & imported_callables and node.id not in native_calls:
++        if (
++            selected_names & imported_callables
++            and node.id not in native_calls
++            and not (value_owner is not None and value_owner.closed_call(node.id))
++        ):
+             # An unresolved imported function may execute its argument. Keep
+             # direct template arguments and simple local aliases unowned;
+             # this does not claim interprocedural argument-flow analysis.
 diff --git a/src/skillspector/javascript_values.py b/src/skillspector/javascript_values.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1a30593ec
+index 0000000000000000000000000000000000000000..7e5c899cf50123b1af1bf35aa3bdbf11651dfd30
 --- /dev/null
 +++ b/src/skillspector/javascript_values.py
-@@ -0,0 +1,1786 @@
+@@ -0,0 +1,1995 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""A deliberately small, closed value/use proof for JavaScript data strings.
@@ -2170,6 +2634,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +
 +import re
 +from collections import defaultdict
++from dataclasses import dataclass, field
 +
 +_GLOBAL_CAPABILITIES = {
 +    "Error",
@@ -2224,7 +2689,21 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +    """A syntax shape outside the bounded value proof, not a budget overrun."""
 +
 +
-+def data_literal_ranges(data, nodes, parents, check_runtime, *, opaque_only=False):
++@dataclass
++class ValueUseEvidence:
++    """Node identities on a single retained tree; not portable source ranges."""
++
++    path_arguments: set[int] = field(default_factory=set)
++    data_results: set[int] = field(default_factory=set)
++    pattern_values: set[int] = field(default_factory=set)
++    external_outputs: set[int] = field(default_factory=set)
++    printed_calls: set[int] = field(default_factory=set)
++    closed_calls: set[int] = field(default_factory=set)
++    unused_reads: set[int] = field(default_factory=set)
++    ownership_gap: bool = False
++
++
++def data_literal_ranges(data, nodes, parents, check_runtime, *, evidence, opaque_only=False):
 +    """Return proven data ranges and authored values reaching unresolved sinks.
 +
 +    Strict mode refuses ownership when any native identity assumption is unproved.
@@ -2521,7 +3000,9 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +        """Resolve ambient names with the same lexical and Annex B boundary."""
 +        step()
 +        if node is None or node.type not in {
-+            "identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"
++            "identifier",
++            "shorthand_property_identifier",
++            "shorthand_property_identifier_pattern",
 +        }:
 +            return None
 +        name = text(node)
@@ -2879,9 +3360,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +            condition = children[0] if len(children) == 1 else None
 +        if condition is None or condition.type != "binary_expression":
 +            return False
-+        operator, left, right = (
-+            field(condition, name) for name in ("operator", "left", "right")
-+        )
++        operator, left, right = (field(condition, name) for name in ("operator", "left", "right"))
 +        if (
 +            operator is None
 +            or text(operator) != "==="
@@ -2918,7 +3397,125 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +            return True
 +        return native_values is not None and native_values.serializes_without_callbacks(args[0])
 +
-+    def is_data(initial, *, boundary=None):
++    unused_cache = {}
++
++    def private_unused(name):
++        if name.id in unused_cache:
++            return unused_cache[name.id]
++        owner = parent(name)
++        if not (
++            owner is not None
++            and owner.type == "variable_declarator"
++            and const_declaration(owner)
++            and parent(parent(owner)).type != "export_statement"
++            and data_definition(name) == name
++        ):
++            return False
++        scope = function_scope(name)
++        for reference in references[text(name)]:
++            step()
++            if reference == name:
++                continue
++            actual = data_definition(reference)
++            if actual is not None and actual != name:
++                continue
++            if function_scope(reference) != scope and not scope_encloses(scope, reference):
++                continue
++            unused_cache[name.id] = False
++            return False
++        unused_cache[name.id] = True
++        return True
++
++    def no_observed_caller(scope):
++        # This is a bounded in-file destination check, not evidence about
++        # external callers. Never grant source ownership on that basis.
++        if scope is None:
++            return False
++        if scope.type == "function_declaration":
++            # Without module syntax a top-level declaration may install a
++            # callable on the global object without another lexical reference.
++            if parent(scope) is None or parent(scope).type == "program":
++                return False
++            name = field(scope, "name")
++        elif scope.type == "arrow_function":
++            owner = parent(scope)
++            if owner is None or owner.type != "variable_declarator" or not const_declaration(owner):
++                return False
++            name = field(owner, "name")
++        elif scope.type == "method_definition":
++            body = parent(scope)
++            cls = parent(body) if body is not None else None
++            if cls is None or cls.type != "class_declaration":
++                return False
++            name = field(cls, "name")
++        else:
++            return False
++        return name is not None and name.type == "identifier" and references[text(name)] == [name]
++
++    def printed_scalar_return(initial, function):
++        # Only the actual result of this declaration reaches the one known
++        # console call. An exported function may also have out-of-file callers;
++        # this is a destination check, never general data/coercion ownership.
++        if not evidence.printed_calls or initial.type != "template_string" or function is None:
++            return False
++        value = initial
++        while (
++            (p := parent(value)) is not None
++            and p.type == "ternary_expression"
++            and value in (field(p, "consequence"), field(p, "alternative"))
++        ):
++            step()
++            value = p
++        if p is None or p.type != "return_statement" or function.type != "function_declaration":
++            return False
++        name = field(function, "name")
++        if name is None or len(definitions[text(name)]) != 1:
++            return False
++        seen_call = False
++        for ref in references[text(name)]:
++            step()
++            if ref == name:
++                continue
++            call = parent(ref)
++            if not (
++                call is not None
++                and call.id in evidence.printed_calls
++                and field(call, "function") == ref
++            ):
++                return False
++            seen_call = True
++        if not seen_call:
++            return False
++        for part in initial.named_children:
++            step()
++            if part.type != "template_substitution":
++                continue
++            args = semantic_children(part)
++            if len(args) != 1:
++                return False
++            item = args[0]
++            if item.type == "identifier":
++                definition = data_definition(item)
++                decl = parent(definition) if definition is not None else None
++                if (
++                    decl is None
++                    or decl.type != "variable_declarator"
++                    or not const_declaration(decl)
++                ):
++                    return False
++                item = field(decl, "value")
++            if item is None or not (
++                item.type in {"number", "string", "true", "false", "null"}
++                or item.type == "call_expression"
++                and ambient_intrinsic(field(item, "function"), {"Number", "Boolean"})
++            ):
++                return False
++        return True
++
++    def scoped_only():
++        evidence.ownership_gap = True
++
++    def is_data(initial, *, boundary=None, allow_unobserved=False):
 +        # In opaque-only mode a True result also includes unobserved escapes.
 +        # Those preserve legacy accounting and never grant syntax ownership.
 +        pending = [initial]
@@ -2981,6 +3578,9 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                uses = value_reads(name)
 +                if not uses:
 +                    if opaque_only:
++                        continue
++                    if allow_unobserved and private_unused(name):
++                        scoped_only()
 +                        continue
 +                    return False
 +                pending.extend(uses)
@@ -3088,6 +3688,12 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                continue
 +            if p.type == "return_statement":
 +                function = function_scope(p)
++                if (allow_unobserved or opaque_only) and printed_scalar_return(initial, function):
++                    scoped_only()
++                    continue
++                if allow_unobserved and no_observed_caller(function):
++                    scoped_only()
++                    continue
 +                name = field(function, "name") if function is not None else None
 +                if function is None or function.type != "function_declaration" or name is None:
 +                    if opaque_only:
@@ -3157,6 +3763,20 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                and not unsafe_native
 +            ):
 +                continue
++            # Reuse exact native roles, not a containing template range. A
++            # filename consumes its argument; a path builder produces another
++            # value, whose own destinations must still be inspected.
++            if node.id in evidence.path_arguments and not opaque_only and not unsafe_native:
++                continue
++            if node.id in evidence.pattern_values:
++                continue
++            if (
++                call.id in evidence.data_results
++                and node.type in {"string", "template_string"}
++                and not unsafe_native
++            ):
++                pending.append(call)
++                continue
 +            if cap == ("ambient", "URL") and call.type == "new_expression" and index in {0, 1}:
 +                continue
 +            if cap in {("ambient", "JSON.stringify"), ("ambient", "JSON.parse")} and index == 0:
@@ -3164,6 +3784,8 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                    # Replacers/revivers may execute with the input value.
 +                    # Their callback contract is outside this bounded proof.
 +                    return False
++                if not opaque_only and node.type in {"string", "template_string"}:
++                    evidence.closed_calls.add(call.id)
 +                pending.append(call)
 +                continue
 +            if cap == ("ambient", "fetch") and index == 1:
@@ -3206,6 +3828,19 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                if outer is not None and outer.type == "throw_statement":
 +                    scope = function_scope(outer)
 +                    if scope is not None and scope.type != "program":
++                        if (allow_unobserved or opaque_only) and no_observed_caller(scope):
++                            # Without an in-file caller, only a handler inside
++                            # this frame can receive the exception here. Public
++                            # callers remain outside this destination proof.
++                            frame = parent(outer)
++                            while frame is not None and frame != scope:
++                                step()
++                                if frame.type == "try_statement":
++                                    break
++                                frame = parent(frame)
++                            if frame == scope:
++                                scoped_only()
++                                continue
 +                        name = field(scope, "name")
 +                        if (
 +                            scope.type != "function_declaration"
@@ -3229,12 +3864,18 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                }
 +                and index == 0
 +            ):
++                if not opaque_only and len(arguments) == 1 and node.type == "template_string":
++                    evidence.closed_calls.add(call.id)
 +                continue
 +            if (
 +                cap is not None
 +                and cap[0] in {"node:fs", "node:fs/promises"}
 +                and index in _FS_PATH_ARGUMENTS.get(cap[1], set())
 +            ):
++                if not opaque_only and all(
++                    arg == node or arg.type == "string" for arg in arguments
++                ):
++                    evidence.closed_calls.add(call.id)
 +                continue
 +            if (
 +                cap is not None
@@ -3462,8 +4103,17 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                continue
 +            name = text(member)
 +            if name in {
-+                "then", "finally", "allSettled", "any", "race", "reject",
-+                "on", "once", "addListener", "prependListener", "addEventListener",
++                "then",
++                "finally",
++                "allSettled",
++                "any",
++                "race",
++                "reject",
++                "on",
++                "once",
++                "addListener",
++                "prependListener",
++                "addEventListener",
 +                "setUncaughtExceptionCaptureCallback",
 +            }:
 +                error_handler_result = False
@@ -3555,7 +4205,8 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                    ):
 +                        consumer = parent(outer)
 +                        if consumer is not None and consumer.type in {
-+                            "await_expression", "expression_statement"
++                            "await_expression",
++                            "expression_statement",
 +                        }:
 +                            continue
 +                error_handler_result = False
@@ -3564,8 +4215,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +        error_handler_active = True
 +        try:
 +            error_handler_result = all(
-+                function_scope(reference) == function_scope(parameter)
-+                and is_data(reference)
++                function_scope(reference) == function_scope(parameter) and is_data(reference)
 +                for parameter in handlers
 +                for reference in value_reads(parameter)
 +            )
@@ -3806,9 +4456,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                        # A computed write may replace the record's prototype.
 +                        # Keep aliases/factory instances conservative without
 +                        # invalidating unrelated records in the same source.
-+                        computed_storage_roots.update(
-+                            fresh_record_roots(field(binding, "object"))
-+                        )
++                        computed_storage_roots.update(fresh_record_roots(field(binding, "object")))
 +                    if capability(binding) == ("ambient", "process.exitCode"):
 +                        continue
 +                    receiver = field(binding, "object")
@@ -3860,9 +4508,16 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +            from skillspector.javascript_diagnostic_values import DiagnosticTemplateValues
 +
 +            diagnostic_values = DiagnosticTemplateValues(
-+                data=data, nodes=nodes, parents=parents, definition=data_definition,
-+                capability=capability, private_function=local_function, reads=value_reads,
-+                bindings=bindings, ambient_intrinsic=ambient_intrinsic, step=step,
++                data=data,
++                nodes=nodes,
++                parents=parents,
++                definition=data_definition,
++                capability=capability,
++                private_function=local_function,
++                reads=value_reads,
++                bindings=bindings,
++                ambient_intrinsic=ambient_intrinsic,
++                step=step,
 +            )
 +        return diagnostic_values.template_is_data(node)
 +
@@ -3889,12 +4544,19 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +            if diagnostic_template_is_data(node):
 +                literals.append(node)
 +                continue
-+            if not is_data(node) or (
-+                not opaque_only
-+                and any(
-+                    child.type == "template_substitution" and not field_calls_are_data(child)
-+                    for child in node.children
-+                )
++            if node.id in evidence.external_outputs:
++                # A known output, but not a scalar/coercion proof. No syntax
++                # ranges or native call exemptions are derived from it.
++                scoped_only()
++                continue
++            if not is_data(node):
++                # A refused ownership grant is not itself evidence of an
++                # opaque destination. A private unread result has no consumer.
++                if opaque_only or not is_data(node, allow_unobserved=True):
++                    unsupported.append((node.start_byte, node.end_byte))
++            elif not opaque_only and any(
++                child.type == "template_substitution" and not field_calls_are_data(child)
++                for child in node.children
 +            ):
 +                unsupported.append((node.start_byte, node.end_byte))
 +            else:
@@ -3905,7 +4567,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                operator is not None
 +                and text(operator) in {"+", "+="}
 +                and contains_string(node)
-+                and not is_data(node)
++                and not is_data(node, allow_unobserved=True)
 +            ):
 +                unsupported.append((node.start_byte, node.end_byte))
 +        if node.type == "call_expression":
@@ -3930,7 +4592,7 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +                is_local_function
 +                or known_nonstring_result(node)
 +                or ignored_or_boolean_result(node)
-+                or is_data(node)
++                or is_data(node, allow_unobserved=True)
 +            ):
 +                unsupported.append((node.start_byte, node.end_byte))
 +    # Only individually proved data values own their complete syntax. In
@@ -3942,6 +4604,17 @@ index 0000000000000000000000000000000000000000..a80c4f69071c8a2c0b893efe2580bfe1
 +    for node in nodes:
 +        if node.type == "string" and is_data(node):
 +            ranges.append((node.start_byte, node.end_byte))
++        if node.type == "variable_declarator":
++            value, name = field(node, "value"), field(node, "name")
++            if (
++                value is not None
++                and value.type == "identifier"
++                and name is not None
++                and name.type == "identifier"
++                and function_scope(node).type != "program"
++                and private_unused(name)
++            ):
++                evidence.unused_reads.add(value.id)
 +    return ranges, unsupported
 diff --git a/src/skillspector/llm_analyzer_base.py b/src/skillspector/llm_analyzer_base.py
 index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f7109345f72d453 100644
@@ -4561,10 +5234,10 @@ index 15d3a47b2283a94a578bff368d5f9503d8bef311..bbd524f3f6157e00ca1fd8071f710934
                  logger.warning(
 diff --git a/src/skillspector/markdown_source.py b/src/skillspector/markdown_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c765d8029a2520da38d5eeb9c9820d52b6eaca08
+index 0000000000000000000000000000000000000000..4cf7d1bd24604d67d173ae1a7c74cf64f028a341
 --- /dev/null
 +++ b/src/skillspector/markdown_source.py
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,471 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Conservative raw-source ownership for CommonMark inline syntax and prose."""
@@ -4735,6 +5408,7 @@ index 0000000000000000000000000000000000000000..c765d8029a2520da38d5eeb9c9820d52
 +    ):
 +        self._closers: set[int] = set()
 +        self._bash_fence_bodies: list[tuple[int, int]] = []
++        self._verbatim_bash_scopes: list[tuple[int, int]] = []
 +        self._delimiters: set[int] = set()
 +        self._prose_apostrophes: set[int] = set()
 +        self._inline_code_bodies: list[tuple[int, int]] = []
@@ -4915,18 +5589,31 @@ index 0000000000000000000000000000000000000000..c765d8029a2520da38d5eeb9c9820d52
 +                first, stop = block.map
 +                if 0 <= first < stop - 1 and stop < len(starts):
 +                    opening, body, closing, end = (
-+                        source_offsets[starts[index]] for index in (first, first + 1, stop - 1, stop)
++                        source_offsets[starts[index]]
++                        for index in (first, first + 1, stop - 1, stop)
 +                    )
 +                    # The canonical token supplies context and dialect. Require
 +                    # explicit, column-zero matching fences and an unchanged
 +                    # raw body: no inferred EOF closer, container deindentation,
 +                    # newline conversion or Unicode splitlines boundaries.
-+                    if (
-+                        original_content[opening:body].removesuffix("\n") == block.markup + "bash"
-+                        and original_content[closing:end].removesuffix("\n") == block.markup
-+                        and original_content[body:closing] == block.content
-+                    ):
-+                        self._bash_fence_bodies.append((body, closing))
++                    opener = original_content[opening:body].removesuffix("\n")
++                    closer = original_content[closing:end].removesuffix("\n")
++                    if original_content[body:closing] == block.content:
++                        if opener == block.markup + "bash" and closer == block.markup:
++                            self._bash_fence_bodies.append((body, closing))
++                        # For additive evidence a top-level CommonMark fence may
++                        # be indented or use a longer closer. The original body
++                        # must still equal the complete parsed body byte-for-byte.
++                        # This is NOT an exportable quote-ownership receipt.
++                        marker = closer.lstrip(" ")
++                        if (
++                            opener.lstrip(" ") == block.markup + "bash"
++                            and len(opener) - len(opener.lstrip(" ")) <= 3
++                            and len(closer) - len(marker) <= 3
++                            and len(marker) >= len(block.markup)
++                            and marker == block.markup[0] * len(marker)
++                        ):
++                            self._verbatim_bash_scopes.append((body, closing))
 +            if block.type != "inline" or not block.map or not block.content:
 +                continue
 +            start_line, end_line = block.map
@@ -5014,6 +5701,10 @@ index 0000000000000000000000000000000000000000..c765d8029a2520da38d5eeb9c9820d52
 +    def inline_code_bodies(self) -> tuple[tuple[int, int], ...]:
 +        """Return exact raw bodies of complete canonical inline code spans."""
 +        return tuple(self._inline_code_bodies)
++
++    def verbatim_bash_scopes(self) -> tuple[tuple[int, int], ...]:
++        """Source-identical native bodies for additive inspection, not quote ownership."""
++        return tuple(self._verbatim_bash_scopes)
 +
 +    def bash_fence_bodies(self) -> tuple[tuple[int, int], ...]:
 +        """Return verbatim bodies of explicit closed top-level Bash fences."""
@@ -5382,10 +6073,16 @@ index a8381123057354dec241ee1824a143907018737e..29f8c544e4ea9ec1e6f326bb182fec50
          )
          batches = analyzer.get_batches(available_components, file_cache)
 diff --git a/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py b/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
-index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a47e68b87 100644
+index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..290e82ccdfb2425f87a6dba2368f8157fb87827b 100644
 --- a/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
 +++ b/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
-@@ -55,6 +55,7 @@ from skillspector.bash_syntax import (
+@@ -50,11 +50,13 @@ from skillspector.bash_syntax import (
+     bash_syntax,
+     complete_shell_fences,
+     finite_numeric_operands,
++    literal_output_quote_closers,
+     may_have_formatted_loop,
+     plain_shell_neighbor,
      positional_shell_callers,
      sourced_eval_argument,
  )
@@ -5393,7 +6090,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
  from skillspector.inspection_ledger import (
      MAX_FINDING_OUTPUT_RECORDS,
      LedgerReason,
-@@ -65,6 +66,7 @@ from skillspector.inspection_ledger import (
+@@ -65,6 +67,7 @@ from skillspector.inspection_ledger import (
      StaticParserDiagnostic,
  )
  from skillspector.javascript_ast import ParseFailure
@@ -5401,7 +6098,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
  from skillspector.javascript_tokens import JavaScriptTemplateSpans, assertion_template_shell_text
  from skillspector.javascript_tokens import javascript_template_spans as _javascript_template_spans
  from skillspector.json_tokens import JSONSourceOwnership, prepare_json_source
-@@ -93,9 +95,14 @@ from skillspector.python_tokens import (
+@@ -93,9 +96,15 @@ from skillspector.python_tokens import (
  )
  from skillspector.python_tokens import python_literal_spans as _python_literal_spans
  from skillspector.python_tokens import python_string_body as _python_string_body
@@ -5413,11 +6110,95 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +)
  from skillspector.semgrep_tokens import semgrep_rule_scalar_roles
  from skillspector.shell_helper_argv import is_managed_shell_variable, reconstruct_helper_commands
++from skillspector.shell_source import MAX_SOURCE_BYTES as MAX_NATIVE_SHELL_BYTES
 +from skillspector.shell_source import ShellSourceOwnership
  from skillspector.shell_sources import (
      SAFE_PATH_MARKER,
      ShellSourceContext,
-@@ -4845,6 +4852,9 @@ def _has_shell_command_word_exhaustion(
+@@ -129,6 +138,7 @@ ANALYZER_ID = "static_patterns_tool_misuse"
+ USES_RUNTIME_CHECK = True
+ USES_PYTHON_IMPORT_BOUNDS = True
+ USES_PREPARED_PARSER_ANALYSIS = True
++PREPARE_SHARES_PARSER_ANALYSIS = True
+ USES_RST_SOURCE_TYPE = True
+ USES_SOLE_ORIGINAL_SHELL = True
+ ANALYZE_USES_POSTPROCESS = True
+@@ -3283,6 +3293,7 @@ def _shell_quoted_candidate_limits(
+     check_runtime: Callable[[], None],
+     *,
+     quote_closers: set[int] | None = None,
++    local_shell: bool = False,
+ ) -> dict[int, int]:
+     """Prove literal quote bounds by walking shell source in order.
+
+@@ -3291,7 +3302,15 @@ def _shell_quoted_candidate_limits(
+     bodies have independent lexical state. Heredoc bodies cannot own surrounding
+     quotes. Unsupported delimiters/backticks or
+     unresolved syntax discard ALL ownership, retaining the conservative scan.
++
++    A shell-local reparse can consume lexical bounds. Exporting delimiter
++    positions as well as bounds into a host document requires native
++    confirmation of both. Heredoc syntax is not part of that export.
+     """
++    export_pairs = not local_shell and quote_closers is not None
++    if export_pairs and ("<<" in content or re.search(r"\balias\b", content) is not None):
++        check_runtime()
++        return {}
+     limits: dict[int, int] = {}
+     closers: set[int] = set()
+     parameter_cache: dict[int, _ParameterExpansionEnd] = {}
+@@ -3473,6 +3492,20 @@ def _shell_quoted_candidate_limits(
+
+     if not walk(0, len(content)):
+         return {}
++    if export_pairs and (limits or closers):
++        owner = ShellSourceOwnership(content, check_runtime)
++        limits = {
++            start: end
++            for start, end in limits.items()
++            if owner.owns_double_quoted_candidate(start, end)
++        }
++        native_closers = owner.quote_closing_offsets()
++        if owner.command_starts is None and not limits and closers:
++            # A compact independent native proof can retain a literal marker
++            # delimiter even when the general shfmt AST is unavailable. Never
++            # export command bounds or unsupported syntax through this path.
++            native_closers = frozenset(literal_output_quote_closers(content, check_runtime))
++        closers.intersection_update(native_closers)
+     if quote_closers is not None:
+         quote_closers.update(
+             position
+@@ -3710,7 +3743,11 @@ def _shell_print_forwarder(
+
+
+ def _quoted_printf_data_text(
+-    content: str, quote_limits: dict[int, int], check_runtime: Callable[[], None]
++    content: str,
++    quote_limits: dict[int, int],
++    check_runtime: Callable[[], None],
++    *,
++    shell_source: ShellSourceOwnership | None = None,
+ ) -> str:
+     """Keep static output/conditional operands out of command-name reconstruction."""
+     if not quote_limits or "$(printf" not in content:
+@@ -3751,7 +3788,15 @@ def _quoted_printf_data_text(
+         if not bound[pipeline]:
+             continue
+         prefix = content[start:opening]
+-        if not _quoted_string_comparison(prefix, content[end : end + 256]):
++        native_comparison = (
++            not pipeline
++            and shell_source is not None
++            and (opening, end) in shell_source.scalar_test_substitutions
++            and shell_source.owns_double_quoted_candidate(opening, end)
++        )
++        if not native_comparison and not _quoted_string_comparison(
++            prefix, content[end : end + 256]
++        ):
+             if captured or grouped_output:
+                 continue
+             shift = 0
+@@ -4845,6 +4890,9 @@ def _has_shell_command_word_exhaustion(
                  # Template literal delimiters and their host-language
                  # expressions cannot continue a shell word into later code.
                  unresolved_end = min(unresolved_end, javascript_source.word_end(start))
@@ -5427,7 +6208,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
              if unresolved_end - start > _SHELL_COMMAND_WORD_CHARS:
                  if not _quoted_candidate_is_complete(
                      content, start, quote_limits, check_runtime, quoted_printf_allowed
-@@ -4984,6 +4994,8 @@ def _has_shell_command_word_exhaustion(
+@@ -4984,6 +5032,8 @@ def _has_shell_command_word_exhaustion(
          verify_python_value = parsed.dynamic and python_source is not None
          if operand_diagnostic is not None or verify_python_value:
              comment = python_source.comment(start) if python_source is not None else None
@@ -5436,7 +6217,16 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
              while perl_header is not None and start >= perl_header.end():
                  perl_header = _PERL_HEADER_LINE_RE.match(content, perl_header.end())
              if perl_header is not None:
-@@ -8127,6 +8139,9 @@ class _JavaScriptTemplateOwnership:
+@@ -5140,7 +5190,7 @@ def _has_shell_command_word_exhaustion(
+                 )
+         command_closers: set[int] = set()
+         command_limits = _shell_quoted_candidate_limits(
+-            command_string, check_runtime, quote_closers=command_closers
++            command_string, check_runtime, quote_closers=command_closers, local_shell=True
+         )
+         nested_startup_diagnostics = [
+             item.enclosed(0, len(command_string)) for item in command.startup_diagnostics[:1]
+@@ -8127,9 +8177,13 @@ class _JavaScriptTemplateOwnership:
          self._dialect = dialect
          self._content = content
          self._check_runtime = check_runtime
@@ -5446,15 +6236,36 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
          self._spans: JavaScriptTemplateSpans | None = None
          self._spans_computed = False
          self._unresolved_executables: list[int] = []
-@@ -8145,6 +8160,7 @@ class _JavaScriptTemplateOwnership:
++        self._execution_spans: list[tuple[int, int]] = []
+         self._parse_failures: list[ParseFailure] = []
+         self._generated_markup: list[tuple[int, int]] = []
+         self._regex_literals: list[tuple[int, int]] = []
+@@ -8145,6 +8199,8 @@ class _JavaScriptTemplateOwnership:
                  parse_failures=self._parse_failures,
                  regex_literals=self._regex_literals,
                  generated_markup=self._generated_markup,
-+                _javascript_program=self._values.program() if self._values is not None else None,
++                _value_owner=self._values,
++                _execution_spans=self._execution_spans,
              )
              self._regex_starts = [start for start, _ in self._regex_literals]
              self._spans_computed = True
-@@ -8179,6 +8195,41 @@ class _JavaScriptTemplateOwnership:
+@@ -8171,7 +8227,14 @@ class _JavaScriptTemplateOwnership:
+             )
+         if not self._unresolved_executables:
+             return None
+-        return StaticParserDiagnostic(
++        diagnostic_type = StaticParserDiagnostic
++        if self._values is not None and self._execution_spans:
++            lo, hi = self._execution_spans[0]
++            if any(end <= lo or start >= hi for start, end in self._values.unsupported_values()):
++                # A separately located constructed value is opaque as well. Keep
++                # the native check, coordinates and unchecked scope in the ledger.
++                diagnostic_type = OpaqueJavaScriptValue
++        return diagnostic_type(
+             ParserCause.RUNTIME_DEPENDENT,
+             ParserCheck.COMMAND_STRING_RUNTIME,
+             self._unresolved_executables[0],
+@@ -8179,6 +8242,41 @@ class _JavaScriptTemplateOwnership:
              ParserUncheckedScope.REMAINING_INPUT,
          )
 
@@ -5496,7 +6307,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
      def regex_literal_end(self, position: int) -> int | None:
          """Bound a matching-language candidate by its complete native literal."""
          self._owned_spans()
-@@ -8190,6 +8241,9 @@ class _JavaScriptTemplateOwnership:
+@@ -8190,6 +8288,9 @@ class _JavaScriptTemplateOwnership:
          return None
 
      def owns(self, position: int) -> bool:
@@ -5506,7 +6317,49 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
          spans = self._owned_spans()
          if spans is None:
              return False
-@@ -11129,6 +11183,8 @@ def _markdown_shell_text(
+@@ -10529,6 +10630,7 @@ def _tm1_candidates(
+     variable_matches: list[re.Match[str]] | None = None,
+     check_runtime: Callable[[], None] | None,
+     file_type: str = "",
++    native_effects: tuple[tuple[int, int], ...] = (),
+ ) -> Iterator[tuple[int, int, str, float, bool, int | None, int | None, str | None]]:
+     runtime_check = check_runtime or (lambda: None)
+
+@@ -10680,6 +10782,10 @@ def _tm1_candidates(
+             )
+
+     destructive_iterators = [_destructive_command_candidates(content, check_runtime=check_runtime)]
++    if native_effects:
++        destructive_iterators.append(
++            (lo, hi, content[lo:hi], 0.9, False, None, None, None) for lo, hi in native_effects
++        )
+     if shell_content is not None and shell_content != content:
+         destructive_iterators.append(
+             _destructive_command_candidates(shell_content, check_runtime=check_runtime)
+@@ -11098,6 +11204,9 @@ def _markdown_shell_text(
+     fence_regions: list[tuple[int, int, str]] | None = None,
+     inline_regions: list[tuple[int, int]] | None = None,
+     shell_fence_ranges: list[tuple[int, int]] | None = None,
++    require_quote_receipt: bool = False,
++    shell_scope_ranges: list[tuple[int, int]] | None = None,
++    host_shell_ranges: list[tuple[int, int]] | None = None,
+     hardware_apostrophe_ambiguity: list[bool] | None = None,
+     hardware_apostrophe_locations: list[tuple[int, int]] | None = None,
+     powershell_blocks: list[tuple[int, int]] | None = None,
+@@ -11121,14 +11230,19 @@ def _markdown_shell_text(
+     unlabelled and unclosed fences, for host-language option matching.
+     ``inline_regions`` receives proven inline-code body bounds, whose physical
+     newlines fold into spaces rather than ending a command.
+-    ``shell_fence_ranges`` receives closed, explicitly labelled shell bodies
+-    whose quote ownership can be checked independently of surrounding prose.
++    ``shell_fence_ranges`` receives unchanged, canonically parsed Bash bodies.
++    Exported quote bounds additionally require the strict delimiter receipt.
++    ``shell_scope_ranges`` nominates native shell examples for independent syntax
++    checks; a possible local EOF is not evidence for an enclosing Bash quote.
++    ``host_shell_ranges`` receives shell fragments separately owned by YAML or Make.
+     """
+     output = list(content)
+     prose_apostrophes: set[int] = set()
      inline_possessives: set[int] = set()
      runs: list[tuple[int, int]] = []
      closed_fences: list[tuple[int, int]] = []
@@ -5515,7 +6368,15 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
      inline_messages: dict[int, int] = {}
      list_marker = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t])")
      backtick_runs = re.compile(r"`+")
-@@ -11306,7 +11362,22 @@ def _markdown_shell_text(
+@@ -11290,6 +11404,7 @@ def _markdown_shell_text(
+     tree_fences_allowed = directory_tree_markers and complete_context and "<<" not in content
+     tree_fence_start: int | None = None
+     shell_fence_start: int | None = None
++    candidate_fences: list[tuple[int, int]] = []
+     quoted_block = False
+     in_html = False
+     html_end: re.Pattern[str] | None = None
+@@ -11306,7 +11421,22 @@ def _markdown_shell_text(
      lines = content.splitlines(keepends=True)
      for line_index, line in enumerate(lines):
          check_runtime()
@@ -5538,27 +6399,57 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
          leading = stripped.lstrip(" \t")
          indentation = len(stripped[: len(stripped) - len(leading)].expandtabs(4))
          # List containers survive blank lines and restore their enclosing
-@@ -11574,7 +11645,10 @@ def _markdown_shell_text(
+@@ -11545,7 +11675,7 @@ def _markdown_shell_text(
+                 if (
+                     complete_context
+                     and fence[3] in {"yaml", "yml"}
+-                    and shell_fence_ranges is not None
++                    and host_shell_ranges is not None
+                 ):
+                     section = content[fence_body_start:offset]
+                     parsed = yaml_source_spans(section, check_runtime)
+@@ -11559,23 +11689,23 @@ def _markdown_shell_text(
+                                 and "\n" not in scalar.value
+                                 and section[scalar.start : scalar.end] == scalar.value
+                             ):
+-                                shell_fence_ranges.append(
++                                host_shell_ranges.append(
+                                     (fence_body_start + scalar.start, fence_body_start + scalar.end)
+                                 )
+                 if (
+                     complete_context
+                     and fence[3] in {"make", "makefile", "gmake"}
+-                    and shell_fence_ranges is not None
++                    and host_shell_ranges is not None
+                 ):
+-                    shell_fence_ranges.extend(
++                    host_shell_ranges.extend(
+                         (fence_body_start + lo, fence_body_start + hi)
+                         for lo, hi, diagnostic in _make_output_recipes(
+                             content[fence_body_start:offset], check_runtime
                          )
                          if diagnostic is None
                      )
 -                if shell_fence_start is not None and shell_fence_ranges is not None:
-+                if (
-+                    shell_fence_start is not None and shell_fence_ranges is not None
-+                    and physical_fence_line
-+                ):
-                     shell_fence_ranges.append((shell_fence_start, offset))
+-                    shell_fence_ranges.append((shell_fence_start, offset))
++                if shell_fence_start is not None and physical_fence_line:
++                    candidate_fences.append((shell_fence_start, offset))
                  shell_fence_start = None
                  fence = None
-@@ -11729,6 +11803,7 @@ def _markdown_shell_text(
-                     and shell_fence_ranges is not None
+                 fence_literal_apostrophes.clear()
+@@ -11726,9 +11856,10 @@ def _markdown_shell_text(
+                     tree_fence_start = fence_body_start
+                 if (
+                     complete_context
+-                    and shell_fence_ranges is not None
++                    and (shell_fence_ranges is not None or shell_scope_ranges is not None)
                      and not has_list_marker
                      and not paragraph_in_list
 +                    and physical_fence_line
                      and stripped[prefix + end :].strip() in {"bash", "sh", "shell"}
                  ):
                      shell_fence_start = offset + len(line)
-@@ -11979,6 +12054,8 @@ def _markdown_shell_text(
+@@ -11979,6 +12110,8 @@ def _markdown_shell_text(
                          and not heading
                          and not inline_runtime_guard
                          and "'" in prose_leading
@@ -5567,11 +6458,13 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
                          # Inline-code delimiters are Markdown, not shell
                          # syntax: judge the line with its line-local pairs
                          # blanked, exactly as the masking pass will.
-@@ -12045,6 +12122,27 @@ def _markdown_shell_text(
+@@ -12045,6 +12178,36 @@ def _markdown_shell_text(
      if fence is not None and fence_regions is not None:
          fence_regions.append((fence_body_start, len(content), fence[3]))
      mask_inline_delimiters()
-+    if word_apostrophes and complete_context and "'" in content and "`" in content:
++    prose_proof = word_apostrophes and complete_context and "'" in content and "`" in content
++    canonical_bodies: set[tuple[int, int]] = set()
++    if prose_proof or (shell_fence_ranges is not None and candidate_fences):
 +        # Native inline tokens only nominate punctuation. The shell walk below
 +        # still owns enclosing words, substitutions and their operands.
 +        from skillspector.markdown_tokens import MarkdownCodeSpanClosers
@@ -5580,9 +6473,16 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +        if fence is not None:
 +            excluded.append((fence_body_start, len(content)))
 +        proof = MarkdownCodeSpanClosers(
-+            content, check_runtime, include_tables=True, collect_prose=True,
++            content,
++            check_runtime,
++            include_tables=prose_proof,
++            collect_prose=prose_proof,
 +            excluded_ranges=tuple(excluded),
 +        )
++        if shell_fence_ranges is not None:
++            canonical_bodies = set(
++                proof.bash_fence_bodies() if require_quote_receipt else proof.verbatim_bash_scopes()
++            )
 +        for mark in proof.prose_apostrophe_offsets():
 +            check_runtime()
 +            if shell_line_starts[bisect_right(prose_line_starts, mark) - 1]:
@@ -5595,7 +6495,7 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
      projected = "".join(output)
      quoted_code: dict[int, tuple[int, int, int]] = {}
      if complete_context and (quoted := quoted_list_spans(content, check_runtime)) is not None:
-@@ -12052,8 +12150,26 @@ def _markdown_shell_text(
+@@ -12052,8 +12215,26 @@ def _markdown_shell_text(
          quoted_code.update((start, (end, end, end)) for start, end in quoted.fence_markers)
          if word_apostrophes:
              code_starts = sorted(quoted_code)
@@ -5622,10 +6522,235 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
                  line_start = content.rfind("\n", 0, start) + 1
                  if line_start and content[max(0, line_start - 3) : line_start].rstrip(
                      "\r\n"
-@@ -13435,6 +13551,21 @@ def prepare_analysis(
-     return _PreparedYamlAnalysis(parser, check_runtime) if parser is not None else None
+@@ -12130,7 +12311,14 @@ def _markdown_shell_text(
+                 cursor = max(cursor + 1, parsed.end)
+                 continue
+             cursor += 1
+-        return "".join(output)
++        projected = "".join(output)
++    if shell_scope_ranges is not None:
++        shell_scope_ranges.extend(candidate_fences)
++    if shell_fence_ranges is not None:
++        for start, end in candidate_fences:
++            check_runtime()
++            if (start, end) in canonical_bodies and projected[start:end] == content[start:end]:
++                shell_fence_ranges.append((start, end))
+     return projected
 
 
+@@ -13172,6 +13360,26 @@ class _FiniteShellSource:
+     content: str
+     scopes: tuple[tuple[int, int], ...]
+     sole_original_shell: bool = False
++    effects: tuple[tuple[int, int], ...] = ()
++    native: ShellSourceOwnership | None = None
++
++    def owns_whole(
++        self, content: str, view: SecurityTextView | None, check_runtime: Callable[[], None]
++    ) -> bool:
++        if self.content != content:
++            return False
++        if view is None:
++            return True
++        if view.text != content or view.name not in {"raw", "normalized"} or view.reconstructions:
++            return False
++        if view.source_offsets is None and view.source_end_offsets is None:
++            return True
++        for pos in range(len(content)):
++            if not pos % 4096:
++                check_runtime()
++            if view.source_offset(pos) != pos or view.source_end_offset(pos) != pos + 1:
++                return False
++        return True
+
+     def owns(
+         self,
+@@ -13202,6 +13410,91 @@ class _FiniteShellSource:
+         return True
+
+
++def _backquote_effects(
++    content: str, owner: ShellSourceOwnership, check_runtime: Callable[[], None]
++) -> Iterator[tuple[int, int]]:
++    """Bound findings by a real call's source argv inside the legacy substitution.
++
++    A backquoted body has its own escape processing. Do not interpret escapes,
++    dynamic arguments, or command strings here; the ordinary diagnostic reader
++    still inspects them. Both the native argv and bounded word reader must agree.
++    """
++    bodies = owner.backquote_bodies
++    existing: set[int] | None = None
++    work = 8 * len(content) + _ROOT_GLOB_COMMAND_CHARS
++    for lo, word_end, hi in owner.call_words:
++        check_runtime()
++        index = bisect_right(bodies, (lo, len(content) + 1)) - 1
++        if index < 0 or hi > bodies[index][1] or word_end >= hi:
++            continue
++        work -= hi - lo
++        if work < 0:
++            return
++        raw = content[lo:hi]
++        if any(ch in raw for ch in "\\${}`()<>&|;\r\n\0"):
++            continue
++        head = _parse_shell_command_word(raw, 0, check_runtime=check_runtime)
++        if (
++            head is None
++            or head.dynamic
++            or head.limited
++            or head.end != word_end - lo
++            or head.text.casefold().rsplit("/", 1)[-1] not in _DESTRUCTIVE_COMMAND_BASENAMES
++        ):
++            continue
++        tokens, end, limited = _bounded_shell_tokens(raw, 0, head.end, check_runtime=check_runtime)
++        if (
++            not limited
++            and end == len(raw)
++            and not _has_unsupported_brace_expansion(tokens)
++            and (_has_destructive_root_glob(tokens) or _has_destructive_root_path(tokens))
++        ):
++            if _has_tm1_code_pattern_at(content, lo, hi, check_runtime):
++                continue
++            if existing is None:
++                existing = {
++                    row[0]
++                    for row in _destructive_command_candidates(content, check_runtime=check_runtime)
++                }
++            if lo not in existing:
++                yield lo, hi
++
++
++def _prepare_backquote_effects(
++    content: str,
++    file_type: str,
++    check_runtime: Callable[[], None],
++    native: ShellSourceOwnership | None,
++) -> tuple[tuple[int, int], ...]:
++    if (
++        file_type not in {"shell", "markdown"}
++        or "`" not in content
++        or len(content) > static_runner.SECURITY_VIEW_WINDOW_CHARS
++        or not _may_have_destructive_outer_operands(content)
++    ):
++        return ()
++    if file_type == "markdown":
++        from skillspector.markdown_tokens import MarkdownCodeSpanClosers
++
++        regions = MarkdownCodeSpanClosers(content, check_runtime).verbatim_bash_scopes()
++    else:
++        regions = ((0, len(content)),)
++    effects = []
++    for lo, hi in regions[:64]:
++        check_runtime()
++        body = content[lo:hi]
++        if "`" not in body or not _may_have_destructive_outer_operands(body):
++            continue
++        owner = native if file_type == "shell" else ShellSourceOwnership(body, check_runtime)
++        if owner is None:
++            continue
++        for a, b in _backquote_effects(body, owner, check_runtime):
++            effects.append((lo + a, lo + b))
++            if len(effects) >= MAX_FINDING_OUTPUT_RECORDS:
++                return tuple(sorted(set(effects)))
++    return tuple(sorted(set(effects)))
++
++
+ def prepare_parser_analysis(
+     content: str,
+     file_type: str,
+@@ -13216,19 +13509,33 @@ def prepare_parser_analysis(
+         and ".write_text" in content
+     ):
+         return _PythonGeneratedText(content)
++    native = None
++    if (
++        file_type == "shell"
++        and len(content) <= MAX_NATIVE_SHELL_BYTES
++        and (("[[" in content and "$(printf" in content) or "`" in content)
++    ):
++        native = ShellSourceOwnership(content, check_runtime)
++    effects = _prepare_backquote_effects(content, file_type, check_runtime, native)
+     if file_type in {"shell", "markdown"} and may_have_formatted_loop(content):
+         ranges = []
+         if file_type == "shell":
+             ranges.append((0, len(content)))
+         else:
+-            _markdown_shell_text(content, check_runtime, shell_fence_ranges=ranges)
++            hosts: list[tuple[int, int]] = []
++            _markdown_shell_text(
++                content, check_runtime, shell_scope_ranges=ranges, host_shell_ranges=hosts
++            )
++            ranges = sorted(ranges + hosts)
+         if 0 < len(ranges) <= 64 and sum(end - start for start, end in ranges) <= 1_000_000:
+-            return _FiniteShellSource(content, tuple(ranges), sole_original_shell)
++            return _FiniteShellSource(content, tuple(ranges), sole_original_shell, effects, native)
+     if file_type == "shell" and (
+         (len(content) <= 131_072 and "-c" in content and "$" in content)
+         or (len(content) <= 1_000_000 and content.startswith("#!") and "`" in content)
+     ):
+-        return _FiniteShellSource(content, (), sole_original_shell)
++        return _FiniteShellSource(content, (), sole_original_shell, effects, native)
++    if effects or native is not None:
++        return _FiniteShellSource(content, (), False, effects, native)
+     if file_type == "json":
+         return prepare_json_source(content, check_runtime)
+     if file_type != "yaml":
+@@ -13426,13 +13733,68 @@ class _PreparedYamlAnalysis:
+         return findings
+
+
++@dataclass(frozen=True)
++class _PreparedShellEvidence:
++    original: _FiniteShellSource
++    check_runtime: Callable[[], None]
++
++    def analyze(
++        self, content: str, file_path: str, file_type: str, source_view: SecurityTextView
++    ) -> list[AnalyzerFinding]:
++        # Emit only in the exact whole original view. Never label reconstructed
++        # coordinates or clipped window boundaries as source evidence.
++        effects = (
++            self.original.effects
++            if source_view.name == "raw"
++            and self.original.owns_whole(content, source_view, self.check_runtime)
++            else ()
++        )
++        return analyze(
++            content,
++            file_path,
++            file_type,
++            check_runtime=self.check_runtime,
++            defer_variable_reconciliation=True,
++            _native_effects=effects,
++        )
++
++
+ def prepare_analysis(
+-    content: str, file_type: str, check_runtime: Callable[[], None]
+-) -> _PreparedYamlAnalysis | None:
++    content: str,
++    file_type: str,
++    check_runtime: Callable[[], None],
++    *,
++    parser_analysis: object | None = None,
++) -> _PreparedYamlAnalysis | _PreparedShellEvidence | None:
++    if (
++        file_type in {"shell", "markdown"}
++        and isinstance(parser_analysis, _FiniteShellSource)
++        and parser_analysis.effects
++    ):
++        return _PreparedShellEvidence(parser_analysis, check_runtime)
+     if file_type != "yaml":
+         return None
+-    parser = prepare_parser_analysis(content, file_type, check_runtime)
+-    return _PreparedYamlAnalysis(parser, check_runtime) if parser is not None else None
++    parser = parser_analysis or prepare_parser_analysis(content, file_type, check_runtime)
++    return (
++        _PreparedYamlAnalysis(parser, check_runtime)
++        if isinstance(parser, _YamlParserAnalysis)
++        else None
++    )
++
++
 +def has_opaque_constructed_values(
 +    content: str,
 +    check_runtime: Callable[[], None],
@@ -5639,12 +6764,76 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +        and complete_context
 +        and bool(JavaScriptSourceOwnership(content, check_runtime).unsupported_values())
 +    )
-+
-+
+
+
  def has_bounded_parse_exhaustion(
-     content: str,
-     check_runtime: Callable[[], None],
-@@ -14846,6 +14977,162 @@ def _normalized_bash_comment_diagnostic(
+@@ -13446,19 +13808,25 @@ def has_bounded_parse_exhaustion(
+     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
+     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+ ) -> bool:
+-    """Return whether the bounded static parser leaves an expression unresolved."""
+-    return (
+-        bounded_parse_diagnostic(
+-            content,
+-            check_runtime,
+-            file_type=file_type,
+-            complete_context=complete_context,
+-            prepared_analysis=prepared_analysis,
+-            source_view=source_view,
+-            python_import_check=python_import_check,
+-            python_stdlib_check=python_stdlib_check,
+-        )
+-        is not None
++    """Whether the native parser missed syntax/effects, not a separate opaque value.
++
++    The scanner consumes the detailed diagnostic and records both kinds of
++    incomplete inspection. Callers of this parser-only predicate can distinguish
++    a fully parsed program from an unproven destination of its constructed data.
++    """
++    diagnostic = bounded_parse_diagnostic(
++        content,
++        check_runtime,
++        file_type=file_type,
++        complete_context=complete_context,
++        prepared_analysis=prepared_analysis,
++        source_view=source_view,
++        python_import_check=python_import_check,
++        python_stdlib_check=python_stdlib_check,
++    )
++    return diagnostic is not None and not (
++        isinstance(diagnostic, OpaqueJavaScriptValue)
++        and diagnostic.check == ParserCheck.GENERATED_TEXT_DESTINATION
+     )
+
+
+@@ -13764,6 +14132,9 @@ def _markdown_structure_diagnostic(
+         check_runtime,
+         file_type="markdown",
+         word_apostrophes=True,
++        unbounded_operand=(
++            exhausted.start if exhausted.check is ParserCheck.COMMAND_ARGUMENT_BOUNDARY else None
++        ),
+         prepared_analysis=prepared_analysis,
+         source_view=source_view,
+         **native_options,
+@@ -14438,6 +14809,7 @@ def _markdown_owned_commands_diagnostic(
+     prepared_analysis: object | None = None,
+     source_view: SecurityTextView | None = None,
+     fence_regions: list[tuple[int, int, str]] | None = None,
++    shell_fence_ranges: list[tuple[int, int]] | None = None,
+ ) -> StaticParserDiagnostic | None:
+     if not complete_context:
+         return _markdown_structure_diagnostic(
+@@ -14456,6 +14828,8 @@ def _markdown_owned_commands_diagnostic(
+         inline_code_ranges=ranges,
+         unrendered_code=source_only,
+         fence_regions=fenced,
++        shell_fence_ranges=shell_fence_ranges,
++        require_quote_receipt=True,
+     )
+     for start, end, language in fenced:
+         if end >= len(content):
+@@ -14846,6 +15220,167 @@ def _normalized_bash_comment_diagnostic(
      )
 
 
@@ -5658,7 +6847,10 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +
 +
 +def _shell_frontier_diagnostic(
-+    content: str, check_runtime: Callable[[], None]
++    content: str,
++    check_runtime: Callable[[], None],
++    *,
++    reported_effects: AbstractSet[tuple[int, int]] = frozenset(),
 +) -> StaticParserDiagnostic | None:
 +    """Retain an unaudited runtime scope; never replace another diagnostic."""
 +    owner = ShellSourceOwnership(content, check_runtime)
@@ -5738,7 +6930,9 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +                raw, check_runtime=check_runtime
 +            ):
 +                lo, hi = start + command_start, start + command_end
-+                if _has_tm1_code_pattern_at(content, lo, hi, check_runtime):
++                if (lo, hi) in reported_effects or _has_tm1_code_pattern_at(
++                    content, lo, hi, check_runtime
++                ):
 +                    continue
 +                if reported is None:
 +                    reported = {
@@ -5807,7 +7001,23 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
  def bounded_parse_diagnostic(
      content: str,
      check_runtime: Callable[[], None],
-@@ -14905,6 +15192,31 @@ def bounded_parse_diagnostic(
+@@ -14866,6 +15401,7 @@ def bounded_parse_diagnostic(
+         file_type = "other"
+     if file_type == "markdown":
+         fenced: list[tuple[int, int, str]] = []
++        bash_bodies: list[tuple[int, int]] = []
+         original = _markdown_owned_commands_diagnostic(
+             content,
+             check_runtime,
+@@ -14873,6 +15409,7 @@ def bounded_parse_diagnostic(
+             prepared_analysis=prepared_analysis,
+             source_view=source_view,
+             fence_regions=fenced,
++            shell_fence_ranges=bash_bodies,
+         )
+         if original is not None and complete_context:
+             projected = _audited_table_row(content, original, check_runtime)
+@@ -14905,6 +15442,49 @@ def bounded_parse_diagnostic(
                          original is None or start + diagnostic.start < original.start
                      ):
                          return diagnostic.shifted(start)
@@ -5816,12 +7026,15 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +            # state of an executable example. Only add coverage limitations;
 +            # never use this independent parse to clear the document reader.
 +            inspected = total = 0
++            owned = set(bash_bodies)
 +            for start, end, language in fenced:
 +                check_runtime()
 +                if language not in {"sh", "bash", "shell"} or not start < end < len(content):
 +                    continue
 +                body = content[start:end]
-+                if not _needs_shell_frontier_check(body):
++                # A quote receipt can refine a document candidate only if the
++                # whole Bash example also passes its independent bounded read.
++                if (start, end) not in owned and not _needs_shell_frontier_check(body):
 +                    continue
 +                inspected += 1
 +                total += len(body)
@@ -5833,13 +7046,28 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +                        end,
 +                        ParserUncheckedScope.REMAINING_INPUT,
 +                    )
-+                inner = bounded_parse_diagnostic(body, check_runtime, file_type="shell")
++                body_proof = None
++                if (
++                    isinstance(prepared_analysis, _FiniteShellSource)
++                    and prepared_analysis.effects
++                    and prepared_analysis.owns_whole(content, source_view, check_runtime)
++                ):
++                    effects = tuple(
++                        (lo - start, hi - start)
++                        for lo, hi in prepared_analysis.effects
++                        if start <= lo < hi <= end
++                    )
++                    if effects:
++                        body_proof = _FiniteShellSource(body, (), False, effects)
++                inner = bounded_parse_diagnostic(
++                    body, check_runtime, file_type="shell", prepared_analysis=body_proof
++                )
 +                if inner is not None:
 +                    return inner.shifted(start)
          return original
      exhausted = _has_bounded_parse_exhaustion(
          content,
-@@ -15116,6 +15428,13 @@ def bounded_parse_diagnostic(
+@@ -15116,6 +15696,22 @@ def bounded_parse_diagnostic(
              if diagnostic is not None:
                  return diagnostic.shifted(start + 1)
          return None
@@ -5849,11 +7077,37 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
 +        and complete_context
 +        and _needs_shell_frontier_check(content)
 +    ):
-+        return _shell_frontier_diagnostic(content, check_runtime)
++        effects = (
++            frozenset(prepared_analysis.effects)
++            if (
++                isinstance(prepared_analysis, _FiniteShellSource)
++                and prepared_analysis.effects
++                and prepared_analysis.owns_whole(content, source_view, check_runtime)
++            )
++            else frozenset()
++        )
++        return _shell_frontier_diagnostic(content, check_runtime, reported_effects=effects)
      return exhausted
 
 
-@@ -15195,6 +15514,10 @@ def _has_bounded_parse_exhaustion(
+@@ -15126,6 +15722,7 @@ def _has_bounded_parse_exhaustion(
+     file_type: str,
+     complete_context: bool = True,
+     word_apostrophes: bool = False,
++    unbounded_operand: int | None = None,
+     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
+     prepared_analysis: object | None = None,
+     source_view: SecurityTextView | None = None,
+@@ -15156,6 +15753,8 @@ def _has_bounded_parse_exhaustion(
+     structural_quote_openers = None
+     native_shell_input = content
+     shell_fence_ranges: list[tuple[int, int]] = []
++    shell_scope_ranges: list[tuple[int, int]] = []
++    host_shell_ranges: list[tuple[int, int]] = []
+     json_strings: list[tuple[int, int]] = []
+     json_operand_spans: list[tuple[int, int]] = []
+     python_source = None
+@@ -15195,6 +15794,10 @@ def _has_bounded_parse_exhaustion(
          structural_quote_openers = json_projection.openers
      elif file_type in {"json", "markdown"} and complete_context:
          json_strings = validated_json_string_spans(content, check_runtime)
@@ -5864,7 +7118,135 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
          structural_quote_closers = {end - 1 for _, end in json_strings}
          structural_quote_openers = {start for start, _ in json_strings}
      proven_decoded_json = (
-@@ -15770,6 +16093,10 @@ def _has_bounded_parse_exhaustion(
+@@ -15277,7 +15880,14 @@ def _has_bounded_parse_exhaustion(
+             word_apostrophes=word_apostrophes,
+             directory_tree_markers=word_apostrophes,
+             literal_label_positions=structural_quote_closers if word_apostrophes else None,
+-            shell_fence_ranges=shell_fence_ranges,
++            # A reconstructed or normalized document cannot establish the
++            # original dialect, delimiters and bytes by parsing itself.
++            shell_fence_ranges=(
++                shell_fence_ranges if source_view is None or source_view.name == "raw" else None
++            ),
++            require_quote_receipt=True,
++            shell_scope_ranges=shell_scope_ranges,
++            host_shell_ranges=host_shell_ranges,
+             fence_regions=document_fences,
+             hardware_apostrophe_ambiguity=hardware_apostrophe_ambiguity,
+             hardware_apostrophe_locations=hardware_apostrophe_locations,
+@@ -15380,15 +15990,46 @@ def _has_bounded_parse_exhaustion(
+     quote_limits = None
+     printf_execution: list[StaticParserDiagnostic] = []
+     printf_consumers: list[StaticParserDiagnostic] = []
++    native_shell = None
++    literal_legacy_ends: set[int] = set()
+     if file_type == "shell" and complete_context:
+         # A closing delimiter in proven shell source cannot open a new
+         # command word. Nested substitutions retain their own lexical walk,
+         # so their executable candidates remain independently inspected.
+         structural_quote_closers = set()
+         quote_limits = _shell_quoted_candidate_limits(
+-            content, check_runtime, quote_closers=structural_quote_closers
++            content, check_runtime, quote_closers=structural_quote_closers, local_shell=True
++        )
++        if (
++            isinstance(prepared_analysis, _FiniteShellSource)
++            and prepared_analysis.native is not None
++            and prepared_analysis.owns_whole(content, source_view, check_runtime)
++        ):
++            native_shell = prepared_analysis.native
++            if native_shell.legacy_argument_substitutions and not _shell_redefines_primitives(
++                content, check_runtime, frozenset({"printf"}), shell_substitutions=True
++            ):
++                for close, spans in native_shell.legacy_argument_substitutions.items():
++                    check_runtime()
++                    # A bounded argument reparse must see the complete static
++                    # value and cannot paper over any dynamic output. Restrict
++                    # backquote escapes and data to unambiguous literal scalars.
++                    if all(
++                        hi - lo <= _PRINTF_STATIC_CHARS
++                        and lo < hi
++                        and content[lo] == content[hi - 1] == "`"
++                        and "\\" not in content[lo:hi]
++                        and re.fullmatch(
++                            r"[a-zA-Z0-9_]+",
++                            _static_printf_substitution(content, lo, hi, backtick=True) or "",
++                        )
++                        is not None
++                        for lo, hi in spans
++                    ):
++                        literal_legacy_ends.add(close)
++        shell_word_content = _quoted_printf_data_text(
++            content, quote_limits, check_runtime, shell_source=native_shell
+         )
+-        shell_word_content = _quoted_printf_data_text(content, quote_limits, check_runtime)
+         shell_word_content = _quoted_printf_assignments(
+             content,
+             shell_word_content,
+@@ -15401,7 +16042,7 @@ def _has_bounded_parse_exhaustion(
+             quote_limits = bash_quote_limits | quote_limits
+     elif file_type == "markdown" and complete_context:
+         quote_limits = {}
+-        for start, end in shell_fence_ranges:
++        for start, end in (*shell_fence_ranges, *host_shell_ranges):
+             check_runtime()
+             closers: set[int] = set()
+             limits = _shell_quoted_candidate_limits(
+@@ -15417,7 +16058,11 @@ def _has_bounded_parse_exhaustion(
+         and file_type in {"shell", "markdown"}
+         and may_have_formatted_loop(native_shell_input)
+     ):
+-        ranges = shell_fence_ranges if file_type == "markdown" else [(0, len(content))]
++        ranges = (
++            sorted(shell_scope_ranges + host_shell_ranges)
++            if file_type == "markdown"
++            else [(0, len(content))]
++        )
+         # A setting in an earlier example can change later command bindings
+         # or arithmetic evaluation. Prefer the raw diagnostic in that case.
+         if (
+@@ -15450,6 +16095,18 @@ def _has_bounded_parse_exhaustion(
+                         # offsets. Findings still use the complete raw source.
+                         view[low:high] = "0x0".ljust(high - low)
+                     shell_word_content = "".join(view)
++    shell_scopes = []
++    if word_apostrophes:
++        # A local EOF may bound a dangling word. It cannot, by itself, turn a
++        # completed word with unresolved operands into a short, dangling word.
++        # Keep that fence on the document reader absent proof for this candidate.
++        shell_scopes = sorted(
++            (lo, hi)
++            for lo, hi in (*shell_scope_ranges, *host_shell_ranges)
++            if unbounded_operand is None
++            or not lo <= unbounded_operand < hi
++            or (quote_limits is not None and unbounded_operand in quote_limits)
++        )
+     # Perl ``eval BLOCK`` is recognized from its clause-initial ``eval`` and the
+     # adjacent brace alone, so unlike quote ownership it needs no full context.
+     diagnostic = _has_shell_command_word_exhaustion(
+@@ -15466,8 +16123,8 @@ def _has_bounded_parse_exhaustion(
+         source_commands=source_commands if file_type == "shell" and complete_context else None,
+         complete_context=complete_context,
+         **(
+-            {"shell_fences": complete_shell_fences(content, shell_fence_ranges, check_runtime)}
+-            if word_apostrophes and shell_fence_ranges
++            {"shell_fences": complete_shell_fences(content, shell_scopes, check_runtime)}
++            if shell_scopes
+             else {}
+         ),
+         **(
+@@ -15551,6 +16208,10 @@ def _has_bounded_parse_exhaustion(
+             if native_index >= 0
+             else None
+         )
++        if operand_end is None and literal_legacy_ends and native_shell is not None:
++            legacy_end = native_shell.legacy_argument_end(command_start, body_start)
++            if legacy_end in literal_legacy_ends:
++                operand_end = legacy_end
+         tokens, command_end, exhausted = _bounded_shell_tokens(
+             content,
+             command_start,
+@@ -15770,6 +16431,10 @@ def _has_bounded_parse_exhaustion(
          )
          if diagnostic is not None:
              return diagnostic.shifted(start)
@@ -5875,8 +7257,46 @@ index 098d1c1e90779663b3d89db1d0e9e57a2da2cb8d..845e720050c57dabe82d503af7e4fa3a
      return None
 
 
+@@ -15851,6 +16516,7 @@ def analyze(
+     check_runtime: Callable[[], None] | None = None,
+     _direct_shell_only: bool = False,
+     defer_variable_reconciliation: bool = False,
++    _native_effects: tuple[tuple[int, int], ...] = (),
+ ) -> list[AnalyzerFinding]:
+     """Analyze content for tool misuse patterns (TM1–TM3)."""
+     runtime_check = check_runtime or (lambda: None)
+@@ -15877,6 +16543,7 @@ def analyze(
+
+     tag = [PatternCategory.TOOL_MISUSE.value]
+     tm1_findings_by_key: dict[tuple[int, str], AnalyzerFinding] = {}
++    native_spans = frozenset(_native_effects)
+     direct_safety_by_line: dict[int, tuple[bool, bool]] = {}
+
+     variable_limits: list[static_runner._StaticResourceLimitError] = []
+@@ -15925,6 +16592,7 @@ def analyze(
+         direct_shell_only=_direct_shell_only,
+         shell_content=shell_content,
+         variable_matches=[match for _, match in variable_matches.values()],
++        native_effects=_native_effects,
+         check_runtime=check_runtime,
+         file_type=file_type,
+     ):
+@@ -15986,6 +16654,13 @@ def analyze(
+                 existing.severity = sev
+             continue
+         evidence: dict[str, object] = {static_runner._VIEW_START_EVIDENCE: match_start}
++        if (match_start, match_end) in native_spans:
++            evidence["shell_command"] = {
++                "origin": "backquote_call",
++                "location_precision": "source_span",
++                "source_start_offset": match_start,
++                "source_end_offset": match_end,
++            }
+         if is_direct_shell_true:
+             canonical_start = (
+                 alternate_start
 diff --git a/src/skillspector/nodes/analyzers/static_runner.py b/src/skillspector/nodes/analyzers/static_runner.py
-index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc568a4009ca 100644
+index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..6161af1d1573e31020914676af1f1753676aad69 100644
 --- a/src/skillspector/nodes/analyzers/static_runner.py
 +++ b/src/skillspector/nodes/analyzers/static_runner.py
 @@ -43,11 +43,14 @@ from skillspector.artifacts import (
@@ -6112,7 +7532,19 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
              python_import_bounds=python_import_bounds,
          )
          for finding in findings:
-@@ -3675,6 +3739,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3606,6 +3670,11 @@ def _scan_all_views_with_parser_diagnostics(
+                         content=content,
+                         file_type=_infer_file_type(path),
+                         check_runtime=finding_budget.check_runtime,
++                        **(
++                            {"parser_analysis": parser_analyses.get(id(module))}
++                            if vars(module).get("PREPARE_SHARES_PARSER_ANALYSIS") is True
++                            else {}
++                        ),
+                     )
+                     finding_budget.check_runtime()
+                     notice_hook = getattr(prepared_analyses[id(module)], "inspection_notices", None)
+@@ -3675,6 +3744,7 @@ def _scan_all_views_with_parser_diagnostics(
                  python_import_bounds=python_import_bounds,
                  limited_source_offsets=limited_source_offsets,
                  parser_file_type="json" if _oms_projected else None,
@@ -6120,7 +7552,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
              )
              bounded_parse_limited = bounded_parse_limited or marker_bounded_parse_limited
          except _StaticResourceLimitError as exc:
-@@ -3923,6 +3988,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3923,6 +3993,7 @@ def _scan_all_views_with_parser_diagnostics(
                      for full_view in security_text_views(
                          context_prefix + raw_window,
                          check_runtime=finding_budget.check_runtime,
@@ -6128,7 +7560,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
                      )
                  )
                  if json_ownership is not None and json_ownership.decoded is not None:
-@@ -4151,6 +4217,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4151,6 +4222,7 @@ def _scan_all_views_with_parser_diagnostics(
                      for full_view in security_text_views(
                          projection.text,
                          check_runtime=finding_budget.check_runtime,
@@ -6136,7 +7568,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
                      ):
                          named_view = SecurityTextView(
                              f"{projection.name}-{full_view.name}",
-@@ -4216,6 +4283,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4216,6 +4288,7 @@ def _scan_all_views_with_parser_diagnostics(
                  full_views = security_text_views(
                      continuity.view.text,
                      check_runtime=finding_budget.check_runtime,
@@ -6144,7 +7576,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
                  )
                  across_security_views = len(full_views) > 1
                  for full_view in full_views:
-@@ -4337,6 +4405,19 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4337,6 +4410,18 @@ def _scan_all_views_with_parser_diagnostics(
                      "source_end_offset": end,
                  },
              )
@@ -6152,11 +7584,10 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
 +        bounded_parse_limited
 +        and not python_syntax_error
 +        and parser_diagnostics
-+        and parser_diagnostics[0].check is ParserCheck.GENERATED_TEXT_DESTINATION
 +    ):
 +        # Preserve the structured native witness on both kinds of incomplete
-+        # inspection. Only a value-destination diagnostic is opaque content;
-+        # an independent upstream parser diagnostic keeps its original reason.
++        # inspection. The value reader marks opacity only on a witnessed
++        # destination; an independent native parser witness keeps its fields.
 +        from skillspector.javascript_source import OpaqueJavaScriptValue
 +
 +        if isinstance(parser_diagnostics[0], OpaqueJavaScriptValue):
@@ -6164,7 +7595,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
      return (
          deduplicated,
          (
-@@ -4557,6 +4638,7 @@ def run_static_patterns(
+@@ -4557,6 +4642,7 @@ def run_static_patterns(
              python_source=python_source,
              readable_binary=path in readable_binary_paths,
              source_cache=source_cache,
@@ -6172,7 +7603,7 @@ index 5e15bb460afb59f0615c6a62c2bd68b6c824b509..ed65b796ea0fb22ffdaf113d42febc56
              python_import_bounds=python_import_bounds,
          )
          runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
-@@ -4778,6 +4860,7 @@ def run_static_patterns_with_ledger(
+@@ -4778,6 +4864,7 @@ def run_static_patterns_with_ledger(
                              python_source=python_source,
                              readable_binary=bool(artifact.get("readable_binary")),
                              source_cache=source_cache,
@@ -7561,17 +8992,17 @@ index 1cd08085680e344cbee0494ce48b2743b9b81857..4a808e36b53478ea609327ef6d94c6c2
      return {end - 1 for _, end in validated_json_string_spans(text, check_runtime)}
 diff --git a/src/skillspector/shell_source.py b/src/skillspector/shell_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287d5381352
+index 0000000000000000000000000000000000000000..5fcb77307edb01d67f063319fb01ab25cd61c27f
 --- /dev/null
 +++ b/src/skillspector/shell_source.py
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,442 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Optional, bounded source ownership from the canonical Bash syntax parser.
 +
 +This grants no safety verdict. It distinguishes actual comments, closing quotes,
-+string-test operands and command starts from unrelated lexical candidates. Raw
-+finding extraction is unchanged, and decoded command strings get no ownership.
++string-test operands and command starts from unrelated lexical candidates.
++Only original, complete parser input can supply finding coordinates.
 +"""
 +
 +import json
@@ -7670,6 +9101,9 @@ index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287
 +        self.arithmetic_assignment: tuple[int, int] | None = None
 +        self.first_unstable_command: int | None = None
 +        self.call_words: tuple[tuple[int, int, int], ...] = ()
++        self.scalar_test_substitutions: frozenset[tuple[int, int]] = frozenset()
++        self.legacy_argument_substitutions: dict[int, tuple[tuple[int, int], ...]] = {}
++        self._legacy_literal_parts: tuple[tuple[int, int, int], ...] = ()
 +        self.backquote_bodies: tuple[tuple[int, int], ...] = ()
 +        self.joined_substitutions: tuple[tuple[int, int], ...] = ()
 +        self._ownership_allowed = False
@@ -7755,6 +9189,9 @@ index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287
 +            arithmetic_assignments: list[tuple[int, int]] = []
 +            call_words: list[tuple[int, int, int]] = []
 +            unstable_starts: list[int] = []
++            scalar_tests: set[tuple[int, int]] = set()
++            legacy_arguments: dict[int, tuple[tuple[int, int], ...]] = {}
++            legacy_parts: list[tuple[int, int, int]] = []
 +            backquote_bodies: list[tuple[int, int]] = []
 +            joined_substitutions: list[tuple[int, int]] = []
 +            opaque_assignment = False
@@ -7833,10 +9270,56 @@ index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287
 +                                lo, hi = offset(arg["Pos"]), offset(arg["End"])
 +                                if "$(" in content[lo:hi] or "`" in content[lo:hi]:
 +                                    joined_substitutions.append((lo, hi))
++                        # A literal fragment in a final quoted argv word can own
++                        # its endpoint, never a nested command or another argv.
++                        parts = arguments[-1].get("Parts", [])
++                        if (
++                            len(arguments) > 1
++                            and len(parts) == 1
++                            and parts[0].get("Type") == "DblQuoted"
++                        ):
++                            quoted = parts[0]
++                            fragments = quoted.get("Parts", [])
++                            if any(part.get("Backquotes") is True for part in fragments) and all(
++                                part.get("Type") == "Lit"
++                                or (
++                                    part.get("Type") == "CmdSubst"
++                                    and part.get("Backquotes") is True
++                                )
++                                for part in fragments
++                            ):
++                                close = offset(quoted["Right"])
++                                legacy_arguments[close] = tuple(
++                                    (offset(part["Pos"]), offset(part["End"]))
++                                    for part in fragments
++                                    if part.get("Type") == "CmdSubst"
++                                )
++                                for part in fragments:
++                                    if part.get("Type") == "Lit":
++                                        lo, hi = offset(part["Pos"]), offset(part["End"])
++                                        if lo < hi <= close and content[lo:hi] == part.get("Value"):
++                                            legacy_parts.append((lo, hi, close))
 +                        if can_change_parsing(arguments):
 +                            ownership_allowed = False
 +                            unstable_starts.append(start)
 +                    commands.add(offset(node["Pos"]))
++                if kind == "BinaryTest" and node.get("Op") in {"=", "==", "!="}:
++                    # Only a complete left-hand quoted substitution compared to
++                    # a literal scalar. No pattern, arithmetic or other use.
++                    rhs = literal_word(node["Y"])
++                    parts = node["X"].get("Parts", [])
++                    if rhs and re.fullmatch(r"[A-Za-z0-9_]+", rhs) and len(parts) == 1:
++                        quote = parts[0]
++                        children = quote.get("Parts", [])
++                        if (
++                            quote.get("Type") == "DblQuoted"
++                            and len(children) == 1
++                            and children[0].get("Type") == "CmdSubst"
++                        ):
++                            child = children[0]
++                            lo, hi = offset(child["Pos"]), offset(child["End"])
++                            if offset(quote["Left"]) + 1 == lo < hi == offset(quote["Right"]):
++                                scalar_tests.add((lo, hi))
 +                if (kind == "BinaryTest" and node.get("Op") in {"=", "==", "!=", "=~"}) or (
 +                    kind == "UnaryTest" and node.get("Op") in {"-n", "-z"}
 +                ):
@@ -7894,6 +9377,10 @@ index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287
 +            self.arithmetic_assignment = min(arithmetic_assignments, default=None)
 +            self.first_unstable_command = min(unstable_starts, default=None)
 +            self.call_words = tuple(sorted(call_words))
++            if ownership_allowed and not opaque_assignment:
++                self.scalar_test_substitutions = frozenset(scalar_tests)
++                self.legacy_argument_substitutions = legacy_arguments
++                self._legacy_literal_parts = tuple(sorted(legacy_parts))
 +            self.backquote_bodies = tuple(sorted(backquote_bodies))
 +            self.joined_substitutions = tuple(sorted(joined_substitutions))
 +            self._ownership_allowed = ownership_allowed
@@ -7920,6 +9407,16 @@ index 0000000000000000000000000000000000000000..585e868ea1d567cdc59f00facecf4287
 +            or _contains(self._comments, offset)
 +            or (_contains(self._tests, offset) and not _contains(self._bodies, offset))
 +        )
++
++    def legacy_argument_end(self, start: int, word_end: int) -> int | None:
++        """Return the exact argv quote around a *literal* candidate fragment."""
++        parts = self._legacy_literal_parts
++        index = bisect_right(parts, (start, MAX_SOURCE_BYTES + 1, MAX_SOURCE_BYTES + 1)) - 1
++        if index >= 0:
++            lo, hi, closer = parts[index]
++            if lo <= start < word_end <= hi and self.owns_double_quoted_candidate(start, closer):
++                return closer
++        return None
 +
 +    def quote_closing_offsets(self) -> frozenset[int]:
 +        """Exact canonical quote pairs; absence never certifies coverage."""
@@ -8087,6 +9584,82 @@ index 1bf18177beb9c513c29c4febb5abf8e3bd1e3564..661d3fc58e9eb95e98f84e4815dd4b56
      manifest: dict[str, object]
      manifest_version_source: ManifestVersionSource | None
      previous_manifest: dict[str, object] | None
+diff --git a/tests/nodes/analyzers/test_constructed_value_coverage.py b/tests/nodes/analyzers/test_constructed_value_coverage.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0167da8dee00703d131c25eb0e02742c0bfd451
+--- /dev/null
++++ b/tests/nodes/analyzers/test_constructed_value_coverage.py
+@@ -0,0 +1,24 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""A complete syntax parse cannot certify an unresolved value destination."""
++
++from skillspector.inspection_ledger import LedgerOutcome, LedgerReason, ParserCheck
++from skillspector.nodes.analyzers import static_patterns_tool_misuse as tool
++from skillspector.nodes.analyzers.static_runner import run_static_patterns_with_ledger
++
++
++def test_value_gap_is_not_parser_exhaustion_and_remains_visible_in_real_scan() -> None:
++    source = "const label = notes[key]; console.log(`Value: ${label}`);"
++    assert not tool.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript")
++    assert tool.has_opaque_constructed_values(source, lambda: None, file_type="javascript")
++    result = run_static_patterns_with_ledger(
++        {"components": ["notes.mjs"], "file_cache": {"notes.mjs": source}}, [tool]
++    )
++    [row] = result["inspection_ledger"]
++    assert row["outcome"] is LedgerOutcome.PARTIAL
++    assert row["reason_code"] is LedgerReason.OPAQUE_CONTENT
++    diagnostic = row["parser_diagnostic"]
++    assert diagnostic["check"] is ParserCheck.GENERATED_TEXT_DESTINATION
++    start, end = diagnostic["source_start_offset"], diagnostic["source_end_offset"]
++    assert source[start:end] == "`Value: ${label}`"
+diff --git a/tests/nodes/analyzers/test_shell_native_provenance.py b/tests/nodes/analyzers/test_shell_native_provenance.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..caf09058b940d53820a9cdd81a31fddac11971d1
+--- /dev/null
++++ b/tests/nodes/analyzers/test_shell_native_provenance.py
+@@ -0,0 +1,40 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Benign source-role controls for native shell evidence. Inputs are never executed."""
++
++from array import array
++
++from skillspector.artifacts import SecurityTextView
++from skillspector.bash_syntax import literal_output_quote_closers
++from skillspector.markdown_source import MarkdownCodeSpanClosers
++from skillspector.nodes.analyzers.static_patterns_tool_misuse import _FiniteShellSource
++
++
++def test_native_literal_delimiters_are_all_or_nothing():
++    source = "# Résumé 🪴\necho \"ready\"\nprintf 'done'\n"
++
++    def check():
++        pass
++
++    assert literal_output_quote_closers(source, check) == {source.index('"\n'), source.index("'\n")}
++    assert not literal_output_quote_closers(source + 'echo "incomplete', check)
++    assert not literal_output_quote_closers(source + 'echo "$label"\n', check)
++
++
++def test_verbatim_scope_does_not_export_indented_quote_receipts():
++    text = '  ~~~bash\necho "ready"\n  ~~~~\n'
++    parser = MarkdownCodeSpanClosers(text, lambda: None)
++    assert parser.bash_fence_bodies() == ()
++    assert [text[lo:hi] for lo, hi in parser.verbatim_bash_scopes()] == ['echo "ready"\n']
++
++
++def test_complete_source_provenance_checks_both_endpoints():
++    source = "hello"
++    proof = _FiniteShellSource(source, ())
++    assert proof.owns_whole(source, SecurityTextView("raw", source), lambda: None)
++    shifted = SecurityTextView("raw", source, source_offsets=array("I", range(1, 6)))
++    joined = SecurityTextView("normalized", source, source_end_offsets=array("I", [2, 2, 3, 4, 5]))
++    assert not proof.owns_whole(source, shifted, lambda: None)
++    assert not proof.owns_whole(source, joined, lambda: None)
++    assert not proof.owns_whole(source[1:], SecurityTextView("raw", source[1:]), lambda: None)
 diff --git a/tests/nodes/test_llm_packet_recovery.py b/tests/nodes/test_llm_packet_recovery.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..98230385eb982d9e9297e363dc0355af1c514e2e
