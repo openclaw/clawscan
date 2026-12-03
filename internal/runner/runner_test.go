@@ -2394,29 +2394,48 @@ func TestRunExecutesSkillSpectorScanner(t *testing.T) {
 	}
 }
 
-func TestSkillSpectorUsesResultDirAsDockerSandboxCWD(t *testing.T) {
-	commandRunner := &recordingCommandRunner{
-		writeOutput: `{"status":"clean","findings":[]}`,
-	}
-	result, err := (ExternalScannerRunner{
-		CommandRunner:       commandRunner,
-		Env:                 map[string]string{},
-		SandboxMode:         SandboxModeDocker,
-		SkillSpectorCommand: []string{"skillspector"},
-	}).runSkillSpector(t.TempDir(), "2026-07-24T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "completed" {
-		t.Fatalf("result = %#v", result)
-	}
-	if len(commandRunner.calls) != 1 {
-		t.Fatalf("calls = %#v", commandRunner.calls)
-	}
-	call := commandRunner.calls[0]
-	outputPath := argValue(call.args, "--output")
-	if call.cwd == "" || call.cwd != filepath.Dir(outputPath) {
-		t.Fatalf("cwd = %q, output path = %q", call.cwd, outputPath)
+func TestSkillSpectorDockerConsumesReportWithoutSharedFile(t *testing.T) {
+	const report = `{"status":"clean","findings":[]}`
+	for _, tc := range []struct {
+		name       string
+		stdout     string
+		exitCode   int
+		wantStatus string
+		wantError  string
+	}{
+		{name: "complete", stdout: report, wantStatus: "completed"},
+		{name: "missing", wantStatus: "failed", wantError: "did not return JSON on stdout"},
+		{name: "malformed", stdout: `{"status":`, wantStatus: "failed", wantError: "invalid JSON"},
+		{name: "command failure", stdout: report, exitCode: 2, wantStatus: "failed", wantError: "exit status 2"},
+		{name: "incomplete report", stdout: `{"execution_successful":true,"analysis_completeness":{"is_complete":false},"issues":[]}`, wantStatus: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commandRunner := &stdoutCommandRunner{stdout: tc.stdout, exitCode: intPointer(tc.exitCode)}
+			if tc.exitCode != 0 {
+				commandRunner.err = fmt.Errorf("exit status %d", tc.exitCode)
+			}
+			result, err := (ExternalScannerRunner{
+				CommandRunner:       commandRunner,
+				Env:                 map[string]string{},
+				SandboxMode:         SandboxModeDocker,
+				SkillSpectorCommand: []string{"skillspector"},
+			}).runSkillSpector(t.TempDir(), "2026-12-03T00:00:00Z")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != tc.wantStatus || !strings.Contains(result.Error, tc.wantError) {
+				t.Fatalf("scanner lost its stdout result: %#v", result)
+			}
+			if json.Valid([]byte(tc.stdout)) && (string(result.Raw) != tc.stdout || result.ExitCode == nil || *result.ExitCode != tc.exitCode) {
+				t.Fatalf("scanner changed its report or exit code: %#v", result)
+			}
+			if len(commandRunner.calls) != 1 {
+				t.Fatalf("calls = %#v", commandRunner.calls)
+			}
+			if call := commandRunner.calls[0]; containsArg(call.args, "--output") || call.cwd != "" {
+				t.Fatalf("Docker scan still requires a shared writable report: %#v", call)
+			}
+		})
 	}
 }
 
@@ -2471,7 +2490,7 @@ func TestRunSkillSpectorScansTargetForEveryProfile(t *testing.T) {
 func TestRunUsesDockerSandboxForCommandBackedScannersByDefault(t *testing.T) {
 	target := makeTestSkillDir(t, t.TempDir())
 	host := &recordingCommandRunner{
-		writeOutput: `{"status":"clean","findings":[]}`,
+		stdout: `{"status":"clean","findings":[]}`,
 	}
 	artifact := runTestScan(t, []string{target, "--scanner", "skillspector"}, RunContext{
 		Env: map[string]string{

@@ -2342,6 +2342,16 @@ func (runner ExternalScannerRunner) runSkillSpector(target string, startedAt str
 	}
 	command := commandParts[0]
 	args := append([]string{}, commandParts[1:]...)
+	args = append(args, "scan", target, "--format", "json")
+	if !skillSpectorLLMEnabled(runner.Env) {
+		args = append(args, "--no-llm")
+	}
+	if runner.SandboxMode == SandboxModeDocker {
+		// SkillSpector publishes files privately as the container user. Consume
+		// its JSON stdout so a non-root caller need not read root-owned output.
+		result := runner.runJSONStdout(command, args, startedAt, "SkillSpector", "SkillSpector scanner returned invalid JSON")
+		return validateSkillSpectorReportEvidence(result, runner.JudgeConfigured), nil
+	}
 	resultDir, err := os.MkdirTemp("", "clawscan-skillspector-*")
 	if err != nil {
 		return ScannerResult{}, err
@@ -2350,21 +2360,14 @@ func (runner ExternalScannerRunner) runSkillSpector(target string, startedAt str
 	// SkillSpector scans the target itself for every profile. A filtered copy
 	// would hide paths (such as .git/ or clawscan-results/) from scanners that
 	// gate installs without a judge.
-	cwd := ""
-	if runner.SandboxMode == SandboxModeDocker {
-		cwd = resultDir
-	}
 	resultPath := filepath.Join(resultDir, "skillspector-report.json")
-	args = append(args, "scan", target, "--format", "json", "--output", resultPath)
-	if !skillSpectorLLMEnabled(runner.Env) {
-		args = append(args, "--no-llm")
-	}
+	args = append(args, "--output", resultPath)
 	fullCommand := append([]string{command}, args...)
 	timeout := runner.Timeout
 	if timeout == 0 {
 		timeout = defaultScannerTimeout
 	}
-	output, runErr := runner.CommandRunner.Run(command, args, cwd, timeout)
+	output, runErr := runner.CommandRunner.Run(command, args, "", timeout)
 	raw, readErr := os.ReadFile(resultPath)
 	result := ScannerResult{
 		Status:      "failed",
