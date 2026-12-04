@@ -199,8 +199,11 @@ its SHA-256, and each chunk's size, prompt hash, attempts, status and review
 output. `judge.attempts` still describes only the verdict command. The
 overview of a staged verdict renders the same staged view.
 
-Staged delivery runs one review command per chunk, one after another, before
-the verdict command, all inside the judge's existing time budget.
+A verdict command that fails after every item was reviewed fails the judge
+with `staged_verdict_failed`, keeping its own error and attempts.
+
+Staged delivery runs one review command per chunk, up to four at a time,
+before the verdict command, all inside the judge's existing time budget.
 
 ## ClawHub judge
 

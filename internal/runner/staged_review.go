@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -52,6 +53,12 @@ const (
 	// JudgeErrorStagedSynthesisTooLarge: the verdict prompt over the staged
 	// evidence view exceeds the declared input limit.
 	JudgeErrorStagedSynthesisTooLarge = "staged_synthesis_too_large"
+	// JudgeErrorStagedVerdictFailed: every item was reviewed, but the
+	// verdict command failed or produced no usable JSON object.
+	JudgeErrorStagedVerdictFailed = "staged_verdict_failed"
+
+	// maxConcurrentStagedReviews bounds review commands running at once.
+	maxConcurrentStagedReviews = 4
 
 	// estimatedBytesPerToken is deliberately conservative. Measured on large
 	// SkillSpector reports with the o200k tokenizer, compact JSON averages
@@ -500,16 +507,56 @@ type stagedChunkReview struct {
 
 // validateChunkReview checks that a review accounts for exactly the items in
 // its chunk, once each, with a recognized assessment.
-func validateChunkReview(result any, refs []string) (stagedChunkReview, error) {
+// strictChunkReview mirrors the review schema with pointers so that a
+// missing or null required field is detected rather than read as a zero value.
+type strictChunkReview struct {
+	Items *[]struct {
+		Ref                *string  `json:"ref"`
+		Assessment         *string  `json:"assessment"`
+		ExpectedForPurpose *bool    `json:"expected_for_purpose"`
+		Probability        *float64 `json:"probability"`
+		Note               *string  `json:"note"`
+	} `json:"items"`
+	CrossItemConcerns *[]struct {
+		Refs    *[]string `json:"refs"`
+		Concern *string   `json:"concern"`
+	} `json:"cross_item_concerns"`
+}
+
+func decodeChunkReview(result any) (stagedChunkReview, error) {
 	var review stagedChunkReview
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return review, err
 	}
+	var strict strictChunkReview
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&review); err != nil {
+	if err := decoder.Decode(&strict); err != nil {
 		return review, fmt.Errorf("review output does not match the staged review schema: %w", err)
+	}
+	if strict.Items == nil || strict.CrossItemConcerns == nil {
+		return review, errors.New("review output lacks items or cross_item_concerns")
+	}
+	for position, item := range *strict.Items {
+		if item.Ref == nil || item.Assessment == nil || item.ExpectedForPurpose == nil || item.Probability == nil || item.Note == nil {
+			return review, fmt.Errorf("review item %d lacks a required field", position)
+		}
+		review.Items = append(review.Items, stagedItemReview{Ref: *item.Ref, Assessment: *item.Assessment, ExpectedForPurpose: *item.ExpectedForPurpose, Probability: *item.Probability, Note: *item.Note})
+	}
+	for position, concern := range *strict.CrossItemConcerns {
+		if concern.Refs == nil || concern.Concern == nil {
+			return review, fmt.Errorf("cross-item concern %d lacks a required field", position)
+		}
+		review.CrossItemConcerns = append(review.CrossItemConcerns, stagedConcern{Refs: *concern.Refs, Concern: *concern.Concern})
+	}
+	return review, nil
+}
+
+func validateChunkReview(result any, refs []string) (stagedChunkReview, error) {
+	review, err := decodeChunkReview(result)
+	if err != nil {
+		return review, err
 	}
 	expected := make(map[string]bool, len(refs))
 	for _, ref := range refs {
@@ -950,80 +997,56 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	record.ManifestSHA256 = sha256Hex(string(manifestJSON))
 
-	reviews := make(map[string]stagedItemReview, len(evidence.items))
-	var concerns []stagedConcernView
+	// Review chunks concurrently, each through its own bound runner, then
+	// accept them strictly in chunk order.
+	outcomes := make([]stagedChunkOutcome, len(chunks))
+	runners := make([]*boundCommandRunner, len(chunks))
+	slots := make(chan struct{}, maxConcurrentStagedReviews)
+	var wait sync.WaitGroup
 	for chunkIndex, chunk := range chunks {
-		refs := make([]string, 0, len(chunk.items))
-		for _, itemIndex := range chunk.items {
-			refs = append(refs, evidence.items[itemIndex].ref)
-		}
-		refsJSON, _ := marshalStaged(refs)
-		chunkRecord := StagedReviewChunk{Index: chunkIndex + 1, Items: len(refs), ItemsSHA256: sha256Hex(string(refsJSON)), Status: "failed"}
 		chunkEvidence, err := evidence.renderChunk(chunk, chunkIndex+1, len(chunks))
 		if err != nil {
 			return nil, err
 		}
-		started := time.Now()
-		var review stagedChunkReview
-		var reviewErr string
-		for attempt := 1; attempt <= maxStagedReviewAttempts; attempt++ {
-			chunkRecord.Attempts = attempt
-			outcome, err := runHarnessAttemptInputs(ctx, reviewHarness, staged.Command, opts.Files, true, artifact, commands, deadline, env, sandboxMode, harnessInputs{reviewEvidence: &chunkEvidence, inputLimit: &limit})
-			if err != nil {
-				var tooLarge *judgeInputTooLargeError
-				if errors.As(err, &tooLarge) {
-					chunkRecord.Chars, chunkRecord.EstimatedTokens = tooLarge.chars, tooLarge.tokens
-					chunkRecord.Error = redactEnvValues(err.Error(), env)
-					chunkRecord.CommandStarted = boolPointer(false)
-					chunkRecord.DurationMs = time.Since(started).Milliseconds()
-					record.Chunks = append(record.Chunks, chunkRecord)
-					return stagedFailure(JudgeErrorStagedEvidenceTooLarge, fmt.Sprintf("staged review chunk %d of %d: %s", chunkIndex+1, len(chunks), chunkRecord.Error), record, input, boolPointer(false)), nil
-				}
-				chunkRecord.Error = redactEnvValues(err.Error(), env)
-				chunkRecord.DurationMs = time.Since(started).Milliseconds()
-				record.Chunks = append(record.Chunks, chunkRecord)
-				return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged review chunk %d of %d could not start: %s", chunkIndex+1, len(chunks), chunkRecord.Error), record, input, chunkRecord.CommandStarted), err
-			}
-			result := outcome.result
-			chunkRecord.CommandStarted = result.CommandStarted
-			chunkRecord.PromptSHA = result.PromptSHA
-			chunkRecord.OutputSchemaSHA = result.OutputSchemaSHA
-			if result.Input != nil {
-				chunkRecord.Chars, chunkRecord.EstimatedTokens = result.Input.Chars, result.Input.EstimatedTokens
-			}
-			chunkRecord.Result = result.Result
-			if result.Status != "completed" {
-				reviewErr = result.Error
-				if !outcome.retryable {
-					break
-				}
-				continue
-			}
-			review, err = validateChunkReview(result.Result, refs)
-			if err != nil {
-				reviewErr = err.Error()
-				continue
-			}
-			reviewErr = ""
-			break
+		refs := make([]string, 0, len(chunk.items))
+		for _, itemIndex := range chunk.items {
+			refs = append(refs, evidence.items[itemIndex].ref)
 		}
-		chunkRecord.DurationMs = time.Since(started).Milliseconds()
-		if failure := errors.Join(commands.failure, ctx.Err()); failure != nil {
-			chunkRecord.Error = commandError(failure, reviewErr, env)
-			record.Chunks = append(record.Chunks, chunkRecord)
-			return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged review chunk %d of %d: %s", chunkIndex+1, len(chunks), chunkRecord.Error), record, input, chunkRecord.CommandStarted), failure
+		runners[chunkIndex] = &boundCommandRunner{ctx: commands.ctx, runner: commands.runner}
+		wait.Add(1)
+		go func(chunkIndex int, refs []string, chunkEvidence string) {
+			defer wait.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			outcomes[chunkIndex] = reviewStagedChunk(ctx, opts, artifact, runners[chunkIndex], deadline, env, sandboxMode, limit, chunkIndex, len(chunks), refs, chunkEvidence)
+		}(chunkIndex, refs, chunkEvidence)
+	}
+	wait.Wait()
+	for _, runner := range runners {
+		if runner.attempted {
+			commands.attempted = true
 		}
-		if reviewErr != "" {
-			chunkRecord.Error = reviewErr
-			record.Chunks = append(record.Chunks, chunkRecord)
-			return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged review chunk %d of %d did not account for its evidence: %s", chunkIndex+1, len(chunks), reviewErr), record, input, chunkRecord.CommandStarted), nil
+		if runner.failure != nil && commands.failure == nil {
+			commands.failure = runner.failure
 		}
-		chunkRecord.Status = "completed"
-		record.Chunks = append(record.Chunks, chunkRecord)
-		for _, item := range review.Items {
+	}
+
+	reviews := make(map[string]stagedItemReview, len(evidence.items))
+	var concerns []stagedConcernView
+	for chunkIndex, outcome := range outcomes {
+		record.Chunks = append(record.Chunks, outcome.record)
+		if outcome.code != "" {
+			// Every chunk's record is kept; the first failing chunk names
+			// the typed failure.
+			for _, later := range outcomes[chunkIndex+1:] {
+				record.Chunks = append(record.Chunks, later.record)
+			}
+			return stagedFailure(outcome.code, outcome.message, record, input, outcome.record.CommandStarted), outcome.err
+		}
+		for _, item := range outcome.review.Items {
 			reviews[item.Ref] = item
 		}
-		for _, concern := range review.CrossItemConcerns {
+		for _, concern := range outcome.review.CrossItemConcerns {
 			concerns = append(concerns, stagedConcernView{Chunk: chunkIndex + 1, Refs: concern.Refs, Concern: concern.Concern})
 		}
 	}
@@ -1061,6 +1084,80 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	result.Input = input
 	result.Review = record
+	if result.Status != "completed" {
+		result.ErrorCode = JudgeErrorStagedVerdictFailed
+		return result, err
+	}
 	result.stagedScannerResults = view
 	return result, err
+}
+
+type stagedChunkOutcome struct {
+	record  StagedReviewChunk
+	review  stagedChunkReview
+	code    string
+	message string
+	err     error
+}
+
+// reviewStagedChunk runs one review command, retrying once when it exits
+// successfully with output that does not account for exactly its items.
+func reviewStagedChunk(ctx context.Context, opts JudgeOptions, artifact Artifact, commands *boundCommandRunner, deadline time.Time, env map[string]string, sandboxMode string, limit JudgeInputLimit, chunkIndex int, chunkCount int, refs []string, chunkEvidence string) stagedChunkOutcome {
+	refsJSON, _ := marshalStaged(refs)
+	chunkRecord := StagedReviewChunk{Index: chunkIndex + 1, Items: len(refs), ItemsSHA256: sha256Hex(string(refsJSON)), Status: "failed"}
+	label := fmt.Sprintf("staged review chunk %d of %d", chunkIndex+1, chunkCount)
+	started := time.Now()
+	fail := func(code string, message string, err error) stagedChunkOutcome {
+		chunkRecord.DurationMs = time.Since(started).Milliseconds()
+		return stagedChunkOutcome{record: chunkRecord, code: code, message: label + message, err: err}
+	}
+	var review stagedChunkReview
+	var reviewErr string
+	for attempt := 1; attempt <= maxStagedReviewAttempts; attempt++ {
+		chunkRecord.Attempts = attempt
+		outcome, err := runHarnessAttemptInputs(ctx, reviewHarness, opts.StagedReview.Command, opts.Files, true, artifact, commands, deadline, env, sandboxMode, harnessInputs{reviewEvidence: &chunkEvidence, inputLimit: &limit})
+		if err != nil {
+			chunkRecord.Error = redactEnvValues(err.Error(), env)
+			chunkRecord.CommandStarted = boolPointer(false)
+			var tooLarge *judgeInputTooLargeError
+			if errors.As(err, &tooLarge) {
+				chunkRecord.Chars, chunkRecord.EstimatedTokens = tooLarge.chars, tooLarge.tokens
+				return fail(JudgeErrorStagedEvidenceTooLarge, ": "+chunkRecord.Error, nil)
+			}
+			return fail(JudgeErrorStagedReviewIncomplete, " could not start: "+chunkRecord.Error, err)
+		}
+		result := outcome.result
+		chunkRecord.CommandStarted = result.CommandStarted
+		chunkRecord.PromptSHA = result.PromptSHA
+		chunkRecord.OutputSchemaSHA = result.OutputSchemaSHA
+		if result.Input != nil {
+			chunkRecord.Chars, chunkRecord.EstimatedTokens = result.Input.Chars, result.Input.EstimatedTokens
+		}
+		chunkRecord.Result = result.Result
+		if result.Status != "completed" {
+			reviewErr = result.Error
+			if !outcome.retryable {
+				break
+			}
+			continue
+		}
+		review, err = validateChunkReview(result.Result, refs)
+		if err != nil {
+			reviewErr = err.Error()
+			continue
+		}
+		reviewErr = ""
+		break
+	}
+	if failure := errors.Join(commands.failure, ctx.Err()); failure != nil {
+		chunkRecord.Error = commandError(failure, reviewErr, env)
+		return fail(JudgeErrorStagedReviewIncomplete, ": "+chunkRecord.Error, failure)
+	}
+	if reviewErr != "" {
+		chunkRecord.Error = reviewErr
+		return fail(JudgeErrorStagedReviewIncomplete, " did not account for its evidence: "+reviewErr, nil)
+	}
+	chunkRecord.Status = "completed"
+	chunkRecord.DurationMs = time.Since(started).Milliseconds()
+	return stagedChunkOutcome{record: chunkRecord, review: review}
 }

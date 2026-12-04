@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -141,6 +142,7 @@ func lastJSONBlock(t *testing.T, prompt string) string {
 }
 
 type stagedFake struct {
+	mu             sync.Mutex
 	t              *testing.T
 	reviewPrompts  []string
 	verdictPrompts []string
@@ -148,6 +150,9 @@ type stagedFake struct {
 }
 
 func (fake *stagedFake) Run(_ string, args []string, cwd string, _ time.Duration) (CommandOutput, error) {
+	// Review chunks run concurrently.
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
 	command := args[len(args)-1]
 	prompt, err := os.ReadFile(filepath.Join(cwd, "prompt.md"))
 	if err != nil {
@@ -556,11 +561,9 @@ func TestStagedJudgeFailsClosedWhenAReviewDoesNotAccountForEveryItem(t *testing.
 		}, want: "unknown assessment"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			calls := 0
 			fake := &stagedFake{t: t, review: func(chunk stagedChunkEvidence) map[string]any {
-				calls++
 				review := severityReviewer(chunk)
-				if calls <= 2 {
+				if chunk.Chunk.Index == 2 {
 					test.mutate(review, chunk)
 				}
 				return review
@@ -572,25 +575,78 @@ func TestStagedJudgeFailsClosedWhenAReviewDoesNotAccountForEveryItem(t *testing.
 			if !strings.Contains(result.Error, test.want) || len(fake.verdictPrompts) != 0 {
 				t.Fatalf("error = %q, verdicts = %d", result.Error, len(fake.verdictPrompts))
 			}
-			if chunks := result.Review.Chunks; len(chunks) != 1 || chunks[0].Attempts != maxStagedReviewAttempts || chunks[0].Status != "failed" {
+			chunks := result.Review.Chunks
+			if len(chunks) < 3 || chunks[1].Attempts != maxStagedReviewAttempts || chunks[1].Status != "failed" || chunks[0].Status != "completed" || chunks[2].Status != "completed" {
 				t.Fatalf("chunks = %+v", chunks)
+			}
+			if !strings.Contains(result.Error, "chunk 2 of") {
+				t.Fatalf("error = %q", result.Error)
 			}
 		})
 	}
 }
 
+func TestStagedReviewRequiresEveryFieldOfEveryEntry(t *testing.T) {
+	refs := []string{"a#0"}
+	complete := map[string]any{"items": []any{map[string]any{"ref": "a#0", "assessment": "expected", "expected_for_purpose": true, "probability": 0.1, "note": "ok"}}, "cross_item_concerns": []any{}}
+	if _, err := validateChunkReview(complete, refs); err != nil {
+		t.Fatalf("complete review rejected: %v", err)
+	}
+	for _, field := range []string{"ref", "assessment", "expected_for_purpose", "probability", "note"} {
+		for _, null := range []bool{false, true} {
+			item := map[string]any{"ref": "a#0", "assessment": "expected", "expected_for_purpose": true, "probability": 0.1, "note": "ok"}
+			if null {
+				item[field] = nil
+			} else {
+				delete(item, field)
+			}
+			review := map[string]any{"items": []any{item}, "cross_item_concerns": []any{}}
+			if _, err := validateChunkReview(review, refs); err == nil {
+				t.Fatalf("review without %s (null=%v) was accepted", field, null)
+			}
+		}
+	}
+	for _, review := range []map[string]any{
+		{"items": complete["items"]},
+		{"cross_item_concerns": []any{}, "items": nil},
+		{"items": complete["items"], "cross_item_concerns": []any{map[string]any{"refs": []any{"a#0"}}}},
+		{"items": complete["items"], "cross_item_concerns": []any{}, "verdict": "benign"},
+	} {
+		if _, err := validateChunkReview(review, refs); err == nil {
+			t.Fatalf("incomplete review %v was accepted", review)
+		}
+	}
+}
+
+func TestStagedJudgeTypesAFailedVerdictCommand(t *testing.T) {
+	fake := &stagedFake{t: t, review: severityReviewer}
+	verdictCalls := 0
+	runner := judgeRetryCommand(func(cwd string, timeout time.Duration) (CommandOutput, error) {
+		prompt, _ := os.ReadFile(filepath.Join(cwd, "prompt.md"))
+		if strings.Contains(string(prompt), "{{ review_evidence }}") || strings.Contains(string(prompt), "staged evidence reviewer") {
+			return fake.Run("", []string{"review x"}, cwd, timeout)
+		}
+		verdictCalls++
+		return CommandOutput{Stdout: "not json"}, nil
+	})
+	result, err := RunJudge(clawhubStagedOptions(t), largeArtifact(t, 1120, 7), runner, time.Minute, nil, SandboxModeOff)
+	if err != nil || result.Status != "failed" || result.ErrorCode != JudgeErrorStagedVerdictFailed || verdictCalls != maxJudgeAttempts || len(result.Attempts) != maxJudgeAttempts || result.Review == nil {
+		t.Fatalf("result = %+v, err = %v, verdict calls = %d", result, err, verdictCalls)
+	}
+}
+
 func TestStagedJudgeRetriesAnUnusableReviewOnce(t *testing.T) {
-	calls := 0
+	attempts := map[int]int{}
 	fake := &stagedFake{t: t, review: func(chunk stagedChunkEvidence) map[string]any {
-		calls++
+		attempts[chunk.Chunk.Index]++
 		review := severityReviewer(chunk)
-		if calls == 1 {
+		if chunk.Chunk.Index == 1 && attempts[1] == 1 {
 			review["items"] = review["items"].([]any)[1:]
 		}
 		return review
 	}}
 	result, err := RunJudge(clawhubStagedOptions(t), largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
-	if err != nil || result.Status != "completed" || result.Review.Chunks[0].Attempts != 2 {
+	if err != nil || result.Status != "completed" || result.Review.Chunks[0].Attempts != 2 || result.Review.Chunks[1].Attempts != 1 {
 		t.Fatalf("result = %+v, err = %v", result, err)
 	}
 }
