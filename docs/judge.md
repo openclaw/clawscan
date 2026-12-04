@@ -201,6 +201,9 @@ overview of a staged verdict renders the same staged view.
 
 A verdict command that fails after every item was reviewed fails the judge
 with `staged_verdict_failed`, keeping its own error and attempts.
+A review prompt that cannot be read or rendered fails the judge with
+`staged_setup_failed`. Full items whose long repeated strings were moved
+into the view's `strings` table are marked `sharedStrings: true`.
 
 Staged delivery runs one review command per chunk, up to four at a time,
 before the verdict command, all inside the judge's existing time budget.

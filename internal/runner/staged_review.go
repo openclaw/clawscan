@@ -53,6 +53,9 @@ const (
 	// JudgeErrorStagedSynthesisTooLarge: the verdict prompt over the staged
 	// evidence view exceeds the declared input limit.
 	JudgeErrorStagedSynthesisTooLarge = "staged_synthesis_too_large"
+	// JudgeErrorStagedSetupFailed: staging could not be prepared, for
+	// example because the review prompt could not be read or rendered.
+	JudgeErrorStagedSetupFailed = "staged_setup_failed"
 	// JudgeErrorStagedVerdictFailed: every item was reviewed, but the
 	// verdict command failed or produced no usable JSON object.
 	JudgeErrorStagedVerdictFailed = "staged_verdict_failed"
@@ -356,6 +359,10 @@ type stagedChunk struct {
 type stagedChunkItem struct {
 	Ref  string          `json:"ref"`
 	Item json.RawMessage `json:"item"`
+	// SharedStrings marks a full item whose long repeated strings were
+	// replaced by {"$s": index} references into the view's strings table.
+	// Items without it are verbatim, even if they contain a "$s" key.
+	SharedStrings bool `json:"sharedStrings,omitempty"`
 }
 
 type stagedChunkHeader struct {
@@ -673,9 +680,13 @@ const (
 	stagedSharedStringMin = 64
 )
 
+// canonicalRaw re-encodes a value with sorted keys, keeping each number's
+// exact text.
 func canonicalRaw(raw json.RawMessage) string {
 	var value any
-	if json.Unmarshal(raw, &value) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
 		return string(raw)
 	}
 	encoded, err := marshalStaged(value)
@@ -840,15 +851,23 @@ func shareRepeatedStrings(items []stagedItem) ([]string, []stagedChunkItem, erro
 	}
 	out := make([]stagedChunkItem, 0, len(items))
 	for index, item := range items {
-		raw := item.raw
-		if shareable[index] && len(ids) > 0 {
+		entry := stagedChunkItem{Ref: item.ref, Item: item.raw}
+		shared := false
+		if shareable[index] {
+			walkStrings(decoded[index], func(value string) {
+				if _, ok := ids[value]; ok {
+					shared = true
+				}
+			})
+		}
+		if shared {
 			encoded, err := marshalStaged(replaceSharedStrings(decoded[index], ids))
 			if err != nil {
 				return nil, nil, err
 			}
-			raw = encoded
+			entry.Item, entry.SharedStrings = encoded, true
 		}
-		out = append(out, stagedChunkItem{Ref: item.ref, Item: raw})
+		out = append(out, entry)
 	}
 	return table, out, nil
 }
@@ -951,27 +970,32 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 		SingleEstimatedTokens: single.tokens,
 	}
 	staged := opts.StagedReview
+	// Setup failures fail the judge closed with a typed code; cancellation is
+	// still returned to the caller.
+	setupFailure := func(err error) (*JudgeResult, error) {
+		return stagedFailure(JudgeErrorStagedSetupFailed, "staged review setup failed: "+redactEnvValues(err.Error(), env), nil, input, boolPointer(false)), ctx.Err()
+	}
 	evidence, err := buildStagedEvidence(artifact, staged.Items)
 	if err != nil {
-		return stagedFailure(JudgeErrorStagedEvidenceTooLarge, err.Error(), nil, input, boolPointer(false)), nil
+		return setupFailure(err)
 	}
 
 	reviewSource, ok := promptSourceFromCommand(staged.Command)
 	if !ok {
-		return nil, errors.New("staged review command must render its prompt with {{ prompt:<path> }}")
+		return setupFailure(errors.New("staged review command must render its prompt with {{ prompt:<path> }}"))
 	}
 	state := &judgeCommandState{context: ctx, files: opts.Files}
 	reviewTemplate, err := readJudgeSource(reviewSource, state)
 	if err != nil {
-		return nil, err
+		return setupFailure(err)
 	}
 	emptyEvidence, err := evidence.renderChunk(stagedChunk{}, 0, 0)
 	if err != nil {
-		return nil, err
+		return setupFailure(err)
 	}
 	basePrompt, err := renderPromptTemplateInputs(ctx, string(reviewTemplate), artifact, true, harnessInputs{reviewEvidence: &emptyEvidence})
 	if err != nil {
-		return nil, err
+		return setupFailure(err)
 	}
 	chunks, err := evidence.planStagedChunks(sizeOf(basePrompt), limit)
 	if err != nil {
@@ -993,7 +1017,7 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	manifestJSON, err := marshalStaged(record.Manifest)
 	if err != nil {
-		return nil, err
+		return setupFailure(err)
 	}
 	record.ManifestSHA256 = sha256Hex(string(manifestJSON))
 
@@ -1006,7 +1030,7 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	for chunkIndex, chunk := range chunks {
 		chunkEvidence, err := evidence.renderChunk(chunk, chunkIndex+1, len(chunks))
 		if err != nil {
-			return nil, err
+			return setupFailure(err)
 		}
 		refs := make([]string, 0, len(chunk.items))
 		for _, itemIndex := range chunk.items {

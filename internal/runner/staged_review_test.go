@@ -355,7 +355,10 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 	for _, item := range view.FullItems {
 		var restored any
 		_ = json.Unmarshal(item.Item, &restored)
-		restoredJSON, _ := json.Marshal(expandSharedStrings(t, restored, view.Strings))
+		if item.SharedStrings {
+			restored = expandSharedStrings(t, restored, view.Strings)
+		}
+		restoredJSON, _ := json.Marshal(restored)
 		if got[item.Ref] != canonicalJSON(t, restoredJSON) {
 			t.Fatalf("full item %s changed", item.Ref)
 		}
@@ -618,6 +621,23 @@ func TestStagedReviewRequiresEveryFieldOfEveryEntry(t *testing.T) {
 	}
 }
 
+func TestSharedStringsNeverReinterpretALiteralMarker(t *testing.T) {
+	long := strings.Repeat("repeated remediation text ", 4)
+	literal := json.RawMessage(`{"evidence":{"$s":0},"text":"` + long + `"}`)
+	plain := json.RawMessage(`{"text":"` + long + `"}`)
+	other := json.RawMessage(`{"text":"` + long + `","n":1}`)
+	table, items, err := shareRepeatedStrings([]stagedItem{{ref: "a#0", raw: literal}, {ref: "a#1", raw: plain}, {ref: "a#2", raw: other}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items[0].SharedStrings || string(items[0].Item) != string(literal) {
+		t.Fatalf("an item with a literal $s key was rewritten: %s", items[0].Item)
+	}
+	if !items[1].SharedStrings || !items[2].SharedStrings || len(table) != 1 || table[0] != long {
+		t.Fatalf("table = %q, items = %+v", table, items)
+	}
+}
+
 func TestStagedJudgeTypesAFailedVerdictCommand(t *testing.T) {
 	fake := &stagedFake{t: t, review: severityReviewer}
 	verdictCalls := 0
@@ -689,6 +709,17 @@ func TestStagedJudgeRepeatsEveryFlaggedItemWhenTheyFit(t *testing.T) {
 	}
 	if view.FullItemsScope != fullItemsAll || view.NotRepeated != 0 || len(view.FullItems) < 12 || len(view.Strings) == 0 {
 		t.Fatalf("scope = %q, not repeated = %d, full = %d, strings = %d", view.FullItemsScope, view.NotRepeated, len(view.FullItems), len(view.Strings))
+	}
+}
+
+func TestStagedJudgeTypesASetupFailure(t *testing.T) {
+	opts := clawhubStagedOptions(t)
+	delete(opts.Files, "evidence-review.md")
+	opts.StagedReview.Command = "review {{ prompt:/nonexistent/evidence-review.md }}"
+	fake := &stagedFake{t: t, review: severityReviewer}
+	result, err := RunJudge(opts, largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
+	if err != nil || result.Status != "failed" || result.ErrorCode != JudgeErrorStagedSetupFailed || *result.CommandStarted || len(fake.reviewPrompts)+len(fake.verdictPrompts) != 0 {
+		t.Fatalf("result = %+v, err = %v", result, err)
 	}
 }
 
