@@ -402,6 +402,63 @@
         "evidenceOnly": {
           "type": "boolean",
           "description": "Give the profile's own judge command scanner evidence only: no artifact copy in its workspace and no {{ target.files }}. A --judge override keeps the full workspace."
+        },
+        "inputLimit": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Largest prompt the profile's own judge command accepts. A larger prompt is never sent; the judge stages evidence or fails closed with a typed judge.errorCode.",
+          "properties": {
+            "maxChars": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Unicode characters per prompt; 0 disables this dimension."
+            },
+            "maxEstimatedTokens": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Estimated model tokens per prompt (UTF-8 bytes / 3); 0 disables this dimension."
+            }
+          }
+        },
+        "stagedReview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["command"],
+          "description": "Deliver evidence over inputLimit in bounded review chunks before one verdict prompt. Requires evidenceOnly and inputLimit.",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "Reviews one chunk; renders {{ review_evidence }} through {{ prompt:<path> }}. Keep it as confined as the verdict command."
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scanner", "path"],
+                "properties": {
+                  "scanner": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Dotted path from the scanner report root to an array of finding items; * walks every element of an intermediate array."
+                  },
+                  "groupBy": {
+                    "type": "string",
+                    "description": "Dotted path inside an item whose string value keeps related items in one chunk."
+                  },
+                  "manifest": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Dotted paths inside an item copied verbatim into its verdict manifest row."
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

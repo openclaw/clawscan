@@ -73,8 +73,12 @@ separate commands, but do not add ClawHub-specific flags to `cmd/clawscan`.
 - `--judge` is an external harness command. Do not add a model-provider
   framework to ClawScan unless the product direction changes.
 - The runner is judge-agnostic. Never key runner, scanner, or judge behavior on
-  a profile name. Judge-specific checks (input limits, inspection proofs) belong
-  in the judge command; a failed judge command keeps its own error.
+  a profile name. Judge-specific checks (inspection proofs) belong in the judge
+  command; a failed judge command keeps its own error. A profile may declare
+  its judge's `inputLimit`; the runner then never sends a larger prompt and,
+  with `stagedReview`, delivers every item in verified chunks or fails closed
+  with a typed `judge.errorCode`. Never trim, sample or summarize evidence to
+  fit. See `docs/judge.md`.
 - Judge placeholders and prompt interpolation must fail clearly when they
   reference a scanner that was not requested.
 - The optional overview step is advisory prose about a completed verdict. Its

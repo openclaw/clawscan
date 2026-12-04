@@ -17,7 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-//go:embed clawhub-template/clawscan.yml clawhub/clawscan.yml clawhub/prompt.md clawhub/decisions.md clawhub/output.schema.json clawhub/overview.md clawhub/overview.schema.json clawhub/evidence-judge.md clawhub/evidence-judge.schema.json clawhub/evidence-overview.md openclaw-install-policy/clawscan.yml
+//go:embed clawhub-template/clawscan.yml clawhub/clawscan.yml clawhub/prompt.md clawhub/decisions.md clawhub/output.schema.json clawhub/overview.md clawhub/overview.schema.json clawhub/evidence-judge.md clawhub/evidence-judge.schema.json clawhub/evidence-overview.md clawhub/evidence-review.md clawhub/evidence-review.schema.json openclaw-install-policy/clawscan.yml
 var builtinFiles embed.FS
 
 var builtinProfileConfigPaths = []string{
@@ -145,6 +145,29 @@ type Judge struct {
 	// in its workspace and no {{ target.files }}. It applies only while the
 	// profile's own command runs; a --judge override keeps the full workspace.
 	EvidenceOnly bool `yaml:"evidenceOnly,omitempty"`
+	// InputLimit declares the largest prompt the judge command accepts. A
+	// rendered prompt over it is never sent.
+	InputLimit *JudgeInputLimit `yaml:"inputLimit,omitempty"`
+	// StagedReview delivers evidence over InputLimit in bounded review
+	// chunks before the verdict. It requires evidenceOnly and inputLimit.
+	StagedReview *StagedReview `yaml:"stagedReview,omitempty"`
+}
+
+type JudgeInputLimit struct {
+	MaxChars           int `yaml:"maxChars"`
+	MaxEstimatedTokens int `yaml:"maxEstimatedTokens"`
+}
+
+type StagedReview struct {
+	Command string             `yaml:"command"`
+	Items   []StagedReviewItem `yaml:"items"`
+}
+
+type StagedReviewItem struct {
+	Scanner  string   `yaml:"scanner"`
+	Path     string   `yaml:"path"`
+	GroupBy  string   `yaml:"groupBy,omitempty"`
+	Manifest []string `yaml:"manifest,omitempty"`
 }
 
 // Overview configures the optional overview command that writes a readable
@@ -343,6 +366,7 @@ func resolveProfileOptions(intent cliIntent, selected resolvedProfile, profileNa
 		opts.Overview.Files = files
 	}
 	applyEvidenceOnly(&opts, intent, selected.profile)
+	applyJudgeInputLimit(&opts, intent, selected)
 	return opts, nil
 }
 
@@ -469,6 +493,8 @@ func loadBuiltinProfileFiles() (map[string][]byte, error) {
 		"clawhub/evidence-judge.md",
 		"clawhub/evidence-judge.schema.json",
 		"clawhub/evidence-overview.md",
+		"clawhub/evidence-review.md",
+		"clawhub/evidence-review.schema.json",
 	}
 	files := map[string][]byte{}
 	for _, path := range paths {
@@ -847,6 +873,72 @@ func applyEvidenceOnly(opts *runner.Options, intent cliIntent, profile Profile) 
 	}
 }
 
+// applyJudgeInputLimit carries the profile's declared input limit and staged
+// review to the profile's own judge command; a --judge override declares
+// neither.
+func applyJudgeInputLimit(opts *runner.Options, intent cliIntent, selected resolvedProfile) {
+	judge := selected.profile.Judge
+	if opts.Judge == nil || judge == nil || !shouldUseProfileJudge(intent) || intent.judge != "" {
+		return
+	}
+	if judge.InputLimit != nil {
+		opts.Judge.InputLimit = &runner.JudgeInputLimit{MaxChars: judge.InputLimit.MaxChars, MaxEstimatedTokens: judge.InputLimit.MaxEstimatedTokens}
+	}
+	if judge.StagedReview != nil {
+		staged := &runner.StagedReviewOptions{Command: resolveJudgePaths(judge.StagedReview.Command, selected.configDir)}
+		for _, item := range judge.StagedReview.Items {
+			staged.Items = append(staged.Items, runner.StagedItemSpec{
+				Scanner:  item.Scanner,
+				Path:     item.Path,
+				GroupBy:  item.GroupBy,
+				Manifest: append([]string(nil), item.Manifest...),
+			})
+		}
+		opts.Judge.StagedReview = staged
+	}
+}
+
+func validateJudgeStaging(name string, judge *Judge) error {
+	if judge == nil {
+		return nil
+	}
+	if limit := judge.InputLimit; limit != nil {
+		if limit.MaxChars < 0 || limit.MaxEstimatedTokens < 0 || (limit.MaxChars == 0 && limit.MaxEstimatedTokens == 0) {
+			return fmt.Errorf("Profile %s judge inputLimit must set a positive maxChars or maxEstimatedTokens", name)
+		}
+	}
+	staged := judge.StagedReview
+	if staged == nil {
+		return nil
+	}
+	if !judge.EvidenceOnly || judge.InputLimit == nil {
+		return fmt.Errorf("Profile %s judge stagedReview requires evidenceOnly: true and an inputLimit", name)
+	}
+	if strings.TrimSpace(staged.Command) == "" {
+		return fmt.Errorf("Profile %s judge stagedReview must include a command", name)
+	}
+	if !strings.Contains(staged.Command, "{{ prompt:") {
+		return fmt.Errorf("Profile %s judge stagedReview command must render its prompt with {{ prompt:<path> }}", name)
+	}
+	seen := map[string]bool{}
+	for _, item := range staged.Items {
+		if strings.TrimSpace(item.Scanner) == "" || strings.TrimSpace(item.Path) == "" {
+			return fmt.Errorf("Profile %s judge stagedReview items need a scanner and a path", name)
+		}
+		key := item.Scanner + "\x00" + item.Path
+		if seen[key] {
+			return fmt.Errorf("Profile %s judge stagedReview declares %s %s twice", name, item.Scanner, item.Path)
+		}
+		seen[key] = true
+		for _, path := range append([]string{item.Path, item.GroupBy}, item.Manifest...) {
+			if path != "" && (strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..")) {
+				return fmt.Errorf("Profile %s judge stagedReview path %q is not a dotted path", name, path)
+			}
+		}
+	}
+	return nil
+}
+
 func shouldUseProfileJudge(intent cliIntent) bool {
 	if len(intent.scanners) == 0 {
 		return true
@@ -903,6 +995,9 @@ func invalidDeclaredEnvName(env []string) string {
 func validateProfile(name string, profile Profile) error {
 	if err := runner.ValidateScannerEnvDefaults(profile.ScannerEnvDefaults); err != nil {
 		return fmt.Errorf("Profile %s: %w", name, err)
+	}
+	if err := validateJudgeStaging(name, profile.Judge); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, scanner := range profile.Scanners {
