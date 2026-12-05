@@ -41,8 +41,8 @@ func clawhubStagedOptions(t *testing.T) JudgeOptions {
 		StagedReview: &StagedReviewOptions{
 			Command: "review --output-schema {{ output_schema:evidence-review.schema.json }} --prompt {{ prompt:evidence-review.md }}",
 			Items: []StagedItemSpec{
-				{Scanner: "skillspector", Path: "issues", GroupBy: "location.file", Manifest: []string{"id", "severity", "category", "finding", "location", "occurrences"}},
-				{Scanner: "aig", Path: "runs.*.results", GroupBy: "locations.0.physicalLocation.artifactLocation.uri", Manifest: []string{"ruleId", "level", "message.text", "locations"}},
+				{Scanner: "skillspector", Path: "issues", GroupBy: "location.file", Manifest: []string{"id", "severity", "category", "finding", "location", "occurrences"}, FullWhen: []StagedFieldMatch{{Path: "severity", Values: []string{"high", "critical"}}}, ShareKeys: []string{"pattern", "explanation", "remediation"}},
+				{Scanner: "aig", Path: "runs.*.results", GroupBy: "locations.0.physicalLocation.artifactLocation.uri", Manifest: []string{"ruleId", "level", "message.text", "locations"}, FullWhen: []StagedFieldMatch{{Path: "level", Values: []string{"error"}}}},
 			},
 		},
 	}
@@ -61,7 +61,14 @@ func largeSkillSpectorReport(t *testing.T, issues int, snippetLines int) json.Ra
 		for offset := 0; offset < snippetLines; offset++ {
 			snippet = append(snippet, fmt.Sprintf("    value_%d = run_check(%q, timeout=%d)  # <check> & verify", line+offset, file, offset))
 		}
-		severity := []string{"low", "medium", "high", "critical"}[index%4]
+		// One critical and one high finding in every 40, the rest low/medium.
+		severity := []string{"low", "medium"}[index%2]
+		switch index % 40 {
+		case 0:
+			severity = "critical"
+		case 1:
+			severity = "high"
+		}
 		rule := fmt.Sprintf("R%02d", index%47)
 		location := map[string]any{"file": file, "start_line": line, "end_line": nil}
 		list = append(list, map[string]any{
@@ -171,8 +178,8 @@ func (fake *stagedFake) Run(_ string, args []string, cwd string, _ time.Duration
 	return CommandOutput{Stdout: `{"verdict":"suspicious","confidence":"medium","dimensions":{},"scan_findings_in_context":[]}`}, nil
 }
 
-// severityReviewer cannot clear every 97th item, flags every other critical
-// item and unrated items as concerning, clears the rest, and raises one cross-item concern per
+// severityReviewer cannot clear every 97th item, flags every 16th item and
+// unrated items as concerning, clears the rest, and raises one cross-item concern per
 // chunk.
 func severityReviewer(chunk stagedChunkEvidence) map[string]any {
 	items := []any{}
@@ -182,7 +189,7 @@ func severityReviewer(chunk stagedChunkEvidence) map[string]any {
 		}
 		_ = json.Unmarshal(item.Item, &fields)
 		assessment, probability := "expected", 0.1
-		if fields.Severity == "critical" && itemIndexFromRef(item.Ref)%8 == 7 || fields.Severity == "" {
+		if itemIndexFromRef(item.Ref)%16 == 15 || fields.Severity == "" {
 			assessment, probability = "concerning", 0.6
 		}
 		if itemIndexFromRef(item.Ref)%97 == 0 && strings.HasPrefix(item.Ref, "skillspector:") {
@@ -335,9 +342,10 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 				if canonicalJSON(t, row[column["location"]]) != wantLocation {
 					t.Fatalf("%s location = %s, want %s", ref, row[column["location"]], wantLocation)
 				}
-				var occurrences string
-				if json.Unmarshal(row[column["occurrences"]], &occurrences) != nil || occurrences != "=[location]" {
-					t.Fatalf("%s occurrences = %s, want the location reference", ref, row[column["occurrences"]])
+				// Occurrences equal to [location] are written as true in a
+				// declared sameAs column.
+				if table.SameAs["occurrences"] != "location" || string(row[column["occurrences"]]) != "true" {
+					t.Fatalf("%s occurrences = %s (sameAs %v), want the location reference", ref, row[column["occurrences"]], table.SameAs)
 				}
 			}
 		}
@@ -349,7 +357,8 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 	// and A.I.G items they flagged and the items they could not clear.
 	wantFull := map[string]bool{"aig:runs.0.results#0": true}
 	for index := 0; index < 1120; index++ {
-		if index%8 == 7 || index%97 == 0 {
+		// The floor (critical and high) plus every item a review flagged.
+		if index%40 <= 1 || index%16 == 15 || index%97 == 0 {
 			wantFull[fmt.Sprintf("skillspector:issues#%d", index)] = true
 		}
 	}
@@ -482,7 +491,7 @@ func TestStagedJudgeKeepsAFileTogetherAndSplitsOnlyAnOversizedFile(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	chunks, err := evidence.planStagedChunks(promptSize{chars: 10_000, bytes: 10_000}, clawhubJudgeLimit)
+	chunks, err := evidence.planStagedChunks(promptSize{chars: 10_000, asciiBytes: 10_000}, clawhubJudgeLimit, defaultMaxStagedItemsPerChunk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +512,7 @@ func TestStagedJudgeKeepsAFileTogetherAndSplitsOnlyAnOversizedFile(t *testing.T)
 	// One file whose findings exceed a chunk is split across consecutive
 	// chunks that name it, and still no item is lost.
 	tight := JudgeInputLimit{MaxChars: 60_000}
-	chunks, err = evidence.planStagedChunks(promptSize{chars: 5_000, bytes: 5_000}, tight)
+	chunks, err = evidence.planStagedChunks(promptSize{chars: 5_000, asciiBytes: 5_000}, tight, defaultMaxStagedItemsPerChunk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +632,11 @@ func TestSharedStringsNeverReinterpretALiteralMarker(t *testing.T) {
 	literal := json.RawMessage(`{"evidence":{"$s":0},"text":"` + long + `"}`)
 	plain := json.RawMessage(`{"text":"` + long + `"}`)
 	other := json.RawMessage(`{"text":"` + long + `","n":1}`)
-	table, items, err := shareRepeatedStrings([]stagedItem{{ref: "a#0", raw: literal}, {ref: "a#1", raw: plain}, {ref: "a#2", raw: other}})
+	specs := []StagedItemSpec{{Scanner: "s", Path: "a", ShareKeys: []string{"text"}}}
+	item := func(ref string, raw json.RawMessage) stagedItem {
+		return stagedItem{ref: ref, raw: raw, scanner: "s", specPath: "a"}
+	}
+	table, items, err := shareRepeatedStrings([]stagedItem{item("a#0", literal), item("a#1", plain), item("a#2", other)}, specs)
 	if err != nil {
 		t.Fatal(err)
 	}

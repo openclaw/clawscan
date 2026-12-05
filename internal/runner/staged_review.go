@@ -29,13 +29,14 @@ import (
 //     arrays moved out (coverage gaps, limitations, components and metadata
 //     stay in full);
 //   - one manifest row per item with its declared identity and location fields
-//     and the chunk review's assessment;
-//   - the complete raw item for every item a review marked as anything other
-//     than clearly expected, low-risk behavior; and
+//     and the chunk review's assessment (untrusted model output);
+//   - the complete raw item for every item that matches a declared severity
+//     floor (independent of the reviewer) or that a review did not clear; and
 //   - every cross-item concern a review raised.
 //
-// Any part that cannot be represented within the declared limit fails the
-// judge closed with a typed error code; nothing is summarized away.
+// Items a review cleared and that are below the floor reach the verdict only
+// as rows. Any part that cannot be represented within the declared limits
+// fails the judge closed with a typed error code.
 
 const (
 	judgeDeliverySingle = "single"
@@ -62,11 +63,21 @@ const (
 
 	// maxConcurrentStagedReviews bounds review commands running at once.
 	maxConcurrentStagedReviews = 4
+	// Defaults that bound the model calls a staged run may make.
+	defaultMaxStagedChunks         = 8
+	defaultMaxStagedItemsPerChunk  = 400
+	defaultMaxSharedContextPercent = 25
+	maxStagedReviewTextRunes       = 160
+	maxStagedCrossItemConcerns     = 20
+	maxStagedCrossItemConcernRefs  = 20
 
-	// estimatedBytesPerToken is deliberately conservative. Measured on large
-	// SkillSpector reports with the o200k tokenizer, compact JSON averages
-	// about 3.8 UTF-8 bytes per token; Codex's own estimates use 4.
-	estimatedBytesPerToken = 3
+	// estimatedASCIIBytesPerToken applies to ASCII only. Compact JSON of
+	// large SkillSpector reports averages about 3.8 bytes per token (o200k);
+	// adversarial ASCII (random printable text, hex, punctuation) can run at
+	// 1.35-2 bytes per token, which the Codex command's token-usage check
+	// catches (see docs/judge.md). Every non-ASCII byte counts as a token,
+	// which is a hard upper bound for byte-level BPE.
+	estimatedASCIIBytesPerToken = 3
 
 	// maxStagedReviewAttempts mirrors maxJudgeAttempts: a review that exits
 	// successfully with unusable output is retried once.
@@ -97,11 +108,14 @@ func (limit JudgeInputLimit) fits(chars int, tokens int) bool {
 }
 
 func measurePrompt(prompt string) (chars int, tokens int) {
-	return utf8.RuneCountInString(prompt), estimateTokens(len(prompt))
+	size := sizeOf(prompt)
+	return size.chars, size.tokens()
 }
 
-func estimateTokens(bytes int) int {
-	return (bytes + estimatedBytesPerToken - 1) / estimatedBytesPerToken
+// estimateTokens is a conservative token estimate: ASCII bytes / 3 plus one
+// token per non-ASCII byte.
+func estimateTokens(asciiBytes int, otherBytes int) int {
+	return (asciiBytes+estimatedASCIIBytesPerToken-1)/estimatedASCIIBytesPerToken + otherBytes
 }
 
 type judgeInputTooLargeError struct {
@@ -135,6 +149,41 @@ type StagedReviewOptions struct {
 	// Items declares which arrays inside which scanner reports hold
 	// individually reviewable finding items.
 	Items []StagedItemSpec
+	// MaxChunks bounds review commands per run (default 8).
+	MaxChunks int
+	// MaxItemsPerChunk bounds items per review (default 400).
+	MaxItemsPerChunk int
+	// MaxSharedContextPercent bounds the shared scanner context, which every
+	// review repeats, as a share of the input limit (default 25).
+	MaxSharedContextPercent int
+}
+
+func (options StagedReviewOptions) maxChunks() int {
+	if options.MaxChunks > 0 {
+		return options.MaxChunks
+	}
+	return defaultMaxStagedChunks
+}
+
+func (options StagedReviewOptions) maxItemsPerChunk() int {
+	if options.MaxItemsPerChunk > 0 {
+		return options.MaxItemsPerChunk
+	}
+	return defaultMaxStagedItemsPerChunk
+}
+
+func (options StagedReviewOptions) maxSharedContextPercent() int {
+	if options.MaxSharedContextPercent > 0 {
+		return options.MaxSharedContextPercent
+	}
+	return defaultMaxSharedContextPercent
+}
+
+// StagedFieldMatch matches an item whose string value at Path equals one of
+// Values, ignoring case.
+type StagedFieldMatch struct {
+	Path   string
+	Values []string
 }
 
 // StagedItemSpec declares one array of finding items in a scanner report.
@@ -149,6 +198,13 @@ type StagedItemSpec struct {
 	// Manifest lists dotted paths inside an item copied verbatim into the
 	// verdict prompt's manifest row for every item.
 	Manifest []string
+	// FullWhen is a deterministic floor: an item matching any rule reaches
+	// the verdict in full whatever its review says.
+	FullWhen []StagedFieldMatch
+	// ShareKeys lists object keys whose long repeated string values may be
+	// written once in the verdict view's strings table. Other strings, such
+	// as code excerpts, always stay inline.
+	ShareKeys []string
 }
 
 // StagedReviewRecord is the auditable record of a staged delivery.
@@ -182,6 +238,9 @@ type StagedReviewChunk struct {
 	Attempts        int         `json:"attempts"`
 	DurationMs      int64       `json:"durationMs"`
 	Result          interface{} `json:"result"`
+	// AttemptResults keeps every attempt's status, error and output,
+	// including an invalid first review that a retry replaced.
+	AttemptResults []JudgeAttempt `json:"attemptResults,omitempty"`
 }
 
 var reviewHarness = harnessKind{label: "Staged review", prefix: "review"}
@@ -193,6 +252,8 @@ type stagedItem struct {
 	sha256   string
 	scanner  string
 	specPath string
+	// floor is set when the item matches its spec's FullWhen rules.
+	floor bool
 }
 
 type stagedScannerEntry struct {
@@ -287,6 +348,7 @@ func replaceStagedArray(raw json.RawMessage, segments []string, walked []string,
 					}
 				}
 			}
+			item.floor = matchesAny(compacted, spec.FullWhen)
 			evidence.items = append(evidence.items, item)
 		}
 		marker := map[string]any{
@@ -325,6 +387,25 @@ func replaceStagedArray(raw json.RawMessage, segments []string, walked []string,
 	}
 	object[segment] = replaced
 	return marshalStaged(object)
+}
+
+func matchesAny(raw json.RawMessage, rules []StagedFieldMatch) bool {
+	for _, rule := range rules {
+		value, ok := lookupJSONPath(raw, strings.Split(rule.Path, "."))
+		if !ok {
+			continue
+		}
+		var text string
+		if json.Unmarshal(value, &text) != nil {
+			continue
+		}
+		for _, want := range rule.Values {
+			if strings.EqualFold(strings.TrimSpace(text), want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func lookupJSONPath(raw json.RawMessage, segments []string) (json.RawMessage, bool) {
@@ -401,27 +482,51 @@ func (evidence *stagedEvidence) renderChunk(chunk stagedChunk, index int, of int
 }
 
 type promptSize struct {
-	chars int
-	bytes int
+	chars      int
+	asciiBytes int
+	otherBytes int
 }
 
 func sizeOf(value string) promptSize {
-	return promptSize{chars: utf8.RuneCountInString(value), bytes: len(value)}
+	size := promptSize{chars: utf8.RuneCountInString(value)}
+	for index := 0; index < len(value); index++ {
+		if value[index] < utf8.RuneSelf {
+			size.asciiBytes++
+		} else {
+			size.otherBytes++
+		}
+	}
+	return size
 }
 
 func (size promptSize) plus(other promptSize) promptSize {
-	return promptSize{chars: size.chars + other.chars, bytes: size.bytes + other.bytes}
+	return promptSize{chars: size.chars + other.chars, asciiBytes: size.asciiBytes + other.asciiBytes, otherBytes: size.otherBytes + other.otherBytes}
+}
+
+func (size promptSize) tokens() int {
+	return estimateTokens(size.asciiBytes, size.otherBytes)
 }
 
 func (size promptSize) fits(limit JudgeInputLimit) bool {
-	return limit.fits(size.chars, estimateTokens(size.bytes))
+	return limit.fits(size.chars, size.tokens())
+}
+
+// withinShare reports whether size is at most percent of every limit dimension.
+func (size promptSize) withinShare(limit JudgeInputLimit, percent int) bool {
+	if limit.MaxChars > 0 && size.chars*100 > limit.MaxChars*percent {
+		return false
+	}
+	if limit.MaxEstimatedTokens > 0 && size.tokens()*100 > limit.MaxEstimatedTokens*percent {
+		return false
+	}
+	return true
 }
 
 // planStagedChunks packs items into chunks in report order, keeping each group
 // together unless it alone exceeds a chunk. base is the size of a review prompt
 // with no items.
-func (evidence *stagedEvidence) planStagedChunks(base promptSize, limit JudgeInputLimit) ([]stagedChunk, error) {
-	slack := promptSize{chars: stagedChunkSlackBytes, bytes: stagedChunkSlackBytes}
+func (evidence *stagedEvidence) planStagedChunks(base promptSize, limit JudgeInputLimit, maxItems int) ([]stagedChunk, error) {
+	slack := promptSize{chars: stagedChunkSlackBytes, asciiBytes: stagedChunkSlackBytes}
 	empty := base.plus(slack)
 	if !empty.fits(limit) {
 		return nil, fmt.Errorf("the shared scanner context alone (%d characters) does not fit one review prompt", base.chars)
@@ -439,7 +544,7 @@ func (evidence *stagedEvidence) planStagedChunks(base promptSize, limit JudgeInp
 		item := evidence.items[index]
 		encoded, _ := marshalStaged(stagedChunkItem{Ref: item.ref, Item: item.raw})
 		// One separating comma per item.
-		return sizeOf(string(encoded)).plus(promptSize{chars: 1, bytes: 1})
+		return sizeOf(string(encoded)).plus(promptSize{chars: 1, asciiBytes: 1})
 	}
 	var chunks []stagedChunk
 	current := stagedChunk{}
@@ -459,12 +564,12 @@ func (evidence *stagedEvidence) planStagedChunks(base promptSize, limit JudgeInp
 			sizes[position] = itemSize(index)
 			groupSize = groupSize.plus(sizes[position])
 		}
-		if currentSize.plus(groupSize).fits(limit) {
+		if currentSize.plus(groupSize).fits(limit) && len(current.items)+len(members) <= maxItems {
 			current.items = append(current.items, members...)
 			currentSize = currentSize.plus(groupSize)
 			continue
 		}
-		if empty.plus(groupSize).fits(limit) {
+		if empty.plus(groupSize).fits(limit) && len(members) <= maxItems {
 			flush()
 			current.items = append(current.items, members...)
 			currentSize = currentSize.plus(groupSize)
@@ -477,7 +582,7 @@ func (evidence *stagedEvidence) planStagedChunks(base promptSize, limit JudgeInp
 			if !empty.plus(sizes[position]).fits(limit) {
 				return nil, fmt.Errorf("item %s (%d characters) does not fit one review prompt with the shared scanner context", evidence.items[index].ref, sizes[position].chars)
 			}
-			if !currentSize.plus(sizes[position]).fits(limit) {
+			if !currentSize.plus(sizes[position]).fits(limit) || len(current.items) >= maxItems {
 				flush()
 			}
 			if len(current.splitGroups) == 0 {
@@ -512,8 +617,6 @@ type stagedChunkReview struct {
 	CrossItemConcerns []stagedConcern    `json:"cross_item_concerns"`
 }
 
-// validateChunkReview checks that a review accounts for exactly the items in
-// its chunk, once each, with a recognized assessment.
 // strictChunkReview mirrors the review schema with pointers so that a
 // missing or null required field is detected rather than read as a zero value.
 type strictChunkReview struct {
@@ -545,9 +648,15 @@ func decodeChunkReview(result any) (stagedChunkReview, error) {
 	if strict.Items == nil || strict.CrossItemConcerns == nil {
 		return review, errors.New("review output lacks items or cross_item_concerns")
 	}
+	if len(*strict.CrossItemConcerns) > maxStagedCrossItemConcerns {
+		return review, fmt.Errorf("review lists more than %d cross-item concerns", maxStagedCrossItemConcerns)
+	}
 	for position, item := range *strict.Items {
 		if item.Ref == nil || item.Assessment == nil || item.ExpectedForPurpose == nil || item.Probability == nil || item.Note == nil {
 			return review, fmt.Errorf("review item %d lacks a required field", position)
+		}
+		if utf8.RuneCountInString(*item.Note) > maxStagedReviewTextRunes {
+			return review, fmt.Errorf("review item %d has a note over %d characters", position, maxStagedReviewTextRunes)
 		}
 		review.Items = append(review.Items, stagedItemReview{Ref: *item.Ref, Assessment: *item.Assessment, ExpectedForPurpose: *item.ExpectedForPurpose, Probability: *item.Probability, Note: *item.Note})
 	}
@@ -555,11 +664,16 @@ func decodeChunkReview(result any) (stagedChunkReview, error) {
 		if concern.Refs == nil || concern.Concern == nil {
 			return review, fmt.Errorf("cross-item concern %d lacks a required field", position)
 		}
+		if utf8.RuneCountInString(*concern.Concern) > maxStagedReviewTextRunes || len(*concern.Refs) > maxStagedCrossItemConcernRefs {
+			return review, fmt.Errorf("cross-item concern %d is over %d characters or %d refs", position, maxStagedReviewTextRunes, maxStagedCrossItemConcernRefs)
+		}
 		review.CrossItemConcerns = append(review.CrossItemConcerns, stagedConcern{Refs: *concern.Refs, Concern: *concern.Concern})
 	}
 	return review, nil
 }
 
+// validateChunkReview checks that a review accounts for exactly the items in
+// its chunk, once each, with a recognized assessment and bounded text.
 func validateChunkReview(result any, refs []string) (stagedChunkReview, error) {
 	review, err := decodeChunkReview(result)
 	if err != nil {
@@ -612,11 +726,12 @@ func validateChunkReview(result any, refs []string) (stagedChunkReview, error) {
 }
 
 // needsFullItem reports whether the verdict prompt must repeat an item in
-// full: every item a review did not clear as expected, low-probability
-// behavior. There is no partial fallback: if these items do not all fit, the
-// judge fails closed with staged_synthesis_too_large.
-func needsFullItem(review stagedItemReview) bool {
-	return review.Assessment != "expected" || !review.ExpectedForPurpose || review.Probability >= 0.5
+// full: every item at or above the declared severity floor, whatever its
+// review says, and every item a review did not clear as expected,
+// low-probability behavior. There is no partial fallback: if these items do
+// not all fit, the judge fails closed with staged_synthesis_too_large.
+func needsFullItem(item stagedItem, review stagedItemReview) bool {
+	return item.floor || review.Assessment != "expected" || !review.ExpectedForPurpose || review.Probability >= 0.5
 }
 
 type stagedConcernView struct {
@@ -638,11 +753,14 @@ type stagedReviewGroup struct {
 
 // stagedReviewTable lists every item of one declared array. Rows are grouped
 // by the declared group (usually the file) and start with the item's index in
-// the array, so its ref is items + "#" + index.
+// the array, so its ref is items + "#" + index. Every cell of a column named in
+// SameAs is either true (a one-element list holding the same row's value of
+// the named column) or {"value": <actual>}, so scanner text cannot forge it.
 type stagedReviewTable struct {
 	Items   string              `json:"items"`
 	GroupBy string              `json:"groupBy"`
 	Columns []string            `json:"columns"`
+	SameAs  map[string]string   `json:"sameAs"`
 	Groups  []stagedReviewGroup `json:"groups"`
 }
 
@@ -656,14 +774,10 @@ type stagedVerdictView struct {
 	CrossItemConcerns []stagedConcernView           `json:"crossItemConcerns"`
 }
 
-const (
-	// A manifest cell holding exactly [<earlier cell>] is written as
-	// "=[<earlier column>]"; SkillSpector repeats each location this way.
-	stagedSameAsPrefix = "=["
-	// Strings of at least this length that repeat across full items are
-	// written once in "strings" and referenced as {"$s": index}.
-	stagedSharedStringMin = 64
-)
+// Strings of at least this many characters that repeat across full items, at
+// a declared ShareKeys key, are written once in "strings" and referenced as
+// {"$s": index}.
+const stagedSharedStringMin = 64
 
 // canonicalRaw re-encodes a value with sorted keys, keeping each number's
 // exact text.
@@ -681,13 +795,13 @@ func canonicalRaw(raw json.RawMessage) string {
 	return string(encoded)
 }
 
-func (evidence *stagedEvidence) manifestColumns(specPath string, scanner string, specs []StagedItemSpec) []string {
+func specFor(specs []StagedItemSpec, scanner string, path string) StagedItemSpec {
 	for _, spec := range specs {
-		if spec.Scanner == scanner && spec.Path == specPath {
-			return spec.Manifest
+		if spec.Scanner == scanner && spec.Path == path {
+			return spec
 		}
 	}
-	return nil
+	return StagedItemSpec{}
 }
 
 func itemIndexFromRef(ref string) int {
@@ -695,10 +809,17 @@ func itemIndexFromRef(ref string) int {
 	return index
 }
 
+type stagedTableRows struct {
+	itemsPath string
+	spec      StagedItemSpec
+	groups    []string
+	byGroup   map[string][][]string
+	reviews   map[string][][]json.RawMessage
+}
+
 func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manifestSHA string, chunks int, reviews map[string]stagedItemReview, concerns []stagedConcernView) (string, error) {
-	tables := []stagedReviewTable{}
-	tableIndex := map[string]int{}
-	groupIndex := map[string]map[string]int{}
+	var order []*stagedTableRows
+	tables := map[string]*stagedTableRows{}
 	var full []stagedItem
 	for _, item := range evidence.items {
 		review, ok := reviews[item.ref]
@@ -706,63 +827,43 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 			return "", fmt.Errorf("no review recorded for %s", item.ref)
 		}
 		itemsPath := item.ref[:strings.LastIndex(item.ref, "#")]
-		manifest := evidence.manifestColumns(item.specPath, item.scanner, specs)
-		position, ok := tableIndex[itemsPath]
+		table, ok := tables[itemsPath]
 		if !ok {
-			groupBy := ""
-			for _, spec := range specs {
-				if spec.Scanner == item.scanner && spec.Path == item.specPath {
-					groupBy = spec.GroupBy
-				}
-			}
-			position = len(tables)
-			tableIndex[itemsPath] = position
-			groupIndex[itemsPath] = map[string]int{}
-			tables = append(tables, stagedReviewTable{
-				Items:   itemsPath,
-				GroupBy: groupBy,
-				Columns: append([]string{"#", "assessment", "expected_for_purpose", "probability", "note"}, manifest...),
-				Groups:  []stagedReviewGroup{},
-			})
+			table = &stagedTableRows{itemsPath: itemsPath, spec: specFor(specs, item.scanner, item.specPath), byGroup: map[string][][]string{}, reviews: map[string][][]json.RawMessage{}}
+			tables[itemsPath] = table
+			order = append(order, table)
 		}
-		table := &tables[position]
-		groupPosition, ok := groupIndex[itemsPath][item.group]
-		if !ok {
-			groupPosition = len(table.Groups)
-			groupIndex[itemsPath][item.group] = groupPosition
-			table.Groups = append(table.Groups, stagedReviewGroup{Group: item.group, Rows: [][]json.RawMessage{}})
+		if _, seen := table.byGroup[item.group]; !seen {
+			table.groups = append(table.groups, item.group)
+			table.byGroup[item.group] = [][]string{}
 		}
-		row := make([]json.RawMessage, 0, 5+len(manifest))
+		reviewCells := make([]json.RawMessage, 0, 5)
 		for _, value := range []any{itemIndexFromRef(item.ref), review.Assessment, review.ExpectedForPurpose, review.Probability, review.Note} {
 			encoded, err := marshalStaged(value)
 			if err != nil {
 				return "", err
 			}
-			row = append(row, encoded)
+			reviewCells = append(reviewCells, encoded)
 		}
-		cells := make([]string, len(manifest))
-		for column, path := range manifest {
+		cells := make([]string, len(table.spec.Manifest))
+		for column, path := range table.spec.Manifest {
 			value, found := lookupJSONPath(item.raw, strings.Split(path, "."))
 			if !found {
 				value = json.RawMessage("null")
 			}
 			cells[column] = canonicalRaw(value)
-			cell := json.RawMessage(cells[column])
-			for earlier := 0; earlier < column; earlier++ {
-				if cells[column] == "["+cells[earlier]+"]" {
-					encoded, _ := marshalStaged(stagedSameAsPrefix + manifest[earlier] + "]")
-					cell = encoded
-					break
-				}
-			}
-			row = append(row, cell)
 		}
-		table.Groups[groupPosition].Rows = append(table.Groups[groupPosition].Rows, row)
-		if needsFullItem(review) {
+		table.byGroup[item.group] = append(table.byGroup[item.group], cells)
+		table.reviews[item.group] = append(table.reviews[item.group], reviewCells)
+		if needsFullItem(item, review) {
 			full = append(full, item)
 		}
 	}
-	strings, fullItems, err := shareRepeatedStrings(full)
+	rendered := make([]stagedReviewTable, 0, len(order))
+	for _, table := range order {
+		rendered = append(rendered, table.render())
+	}
+	strings, fullItems, err := shareRepeatedStrings(full, specs)
 	if err != nil {
 		return "", err
 	}
@@ -773,7 +874,7 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 		Delivery:          judgeDeliveryStaged,
 		Manifest:          stagedManifestView{SHA256: manifestSHA, Items: len(evidence.items), Chunks: chunks},
 		Scanners:          evidence.context,
-		ItemReviews:       tables,
+		ItemReviews:       rendered,
 		Strings:           strings,
 		FullItems:         fullItems,
 		CrossItemConcerns: concerns,
@@ -785,11 +886,74 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 	return string(encoded), nil
 }
 
+// render writes the table. A manifest column becomes a SameAs column of an
+// earlier column when at least half its rows hold exactly [that column's
+// value]; SkillSpector repeats each location as its only occurrence.
+func (table *stagedTableRows) render() stagedReviewTable {
+	manifest := table.spec.Manifest
+	sameAs := map[int]int{}
+	total := 0
+	for _, rows := range table.byGroup {
+		total += len(rows)
+	}
+	for column := range manifest {
+		for earlier := 0; earlier < column; earlier++ {
+			if _, used := sameAs[earlier]; used {
+				continue
+			}
+			matches := 0
+			for _, rows := range table.byGroup {
+				for _, cells := range rows {
+					if cells[column] == "["+cells[earlier]+"]" {
+						matches++
+					}
+				}
+			}
+			if total > 0 && matches*2 >= total {
+				sameAs[column] = earlier
+				break
+			}
+		}
+	}
+	out := stagedReviewTable{
+		Items:   table.itemsPath,
+		GroupBy: table.spec.GroupBy,
+		Columns: append([]string{"#", "assessment", "expected_for_purpose", "probability", "note"}, manifest...),
+		SameAs:  map[string]string{},
+		Groups:  []stagedReviewGroup{},
+	}
+	for column, earlier := range sameAs {
+		out.SameAs[manifest[column]] = manifest[earlier]
+	}
+	for _, group := range table.groups {
+		rows := [][]json.RawMessage{}
+		for position, cells := range table.byGroup[group] {
+			row := append([]json.RawMessage{}, table.reviews[group][position]...)
+			for column, cell := range cells {
+				earlier, wrapped := sameAs[column]
+				switch {
+				case !wrapped:
+					row = append(row, json.RawMessage(cell))
+				case cell == "["+cells[earlier]+"]":
+					row = append(row, json.RawMessage("true"))
+				default:
+					row = append(row, json.RawMessage(`{"value":`+cell+`}`))
+				}
+			}
+			rows = append(rows, row)
+		}
+		out.Groups = append(out.Groups, stagedReviewGroup{Group: group, Rows: rows})
+	}
+	return out
+}
+
 // shareRepeatedStrings writes each long string that repeats across full items
-// once, replacing it with {"$s": index}. An item that already uses the "$s"
-// key is left unchanged so the substitution stays unambiguous.
-func shareRepeatedStrings(items []stagedItem) ([]string, []stagedChunkItem, error) {
+// at a declared ShareKeys key once, replacing it with {"$s": index}. Items so
+// rewritten are marked sharedStrings; any other item is verbatim. An item that
+// already uses the "$s" key is never rewritten.
+func shareRepeatedStrings(items []stagedItem, specs []StagedItemSpec) ([]string, []stagedChunkItem, error) {
 	decoded := make([]any, len(items))
+	keys := make([]map[string]bool, len(items))
 	counts := map[string]int{}
 	shareable := make([]bool, len(items))
 	for index, item := range items {
@@ -798,11 +962,15 @@ func shareRepeatedStrings(items []stagedItem) ([]string, []stagedChunkItem, erro
 		if err := decoder.Decode(&decoded[index]); err != nil {
 			return nil, nil, err
 		}
-		if usesSharedStringKey(decoded[index]) {
+		keys[index] = map[string]bool{}
+		for _, key := range specFor(specs, item.scanner, item.specPath).ShareKeys {
+			keys[index][key] = true
+		}
+		if len(keys[index]) == 0 || usesSharedStringKey(decoded[index]) {
 			continue
 		}
 		shareable[index] = true
-		walkStrings(decoded[index], func(value string) {
+		walkKeyedStrings(decoded[index], keys[index], func(value string) {
 			if utf8.RuneCountInString(value) >= stagedSharedStringMin {
 				counts[value]++
 			}
@@ -810,40 +978,75 @@ func shareRepeatedStrings(items []stagedItem) ([]string, []stagedChunkItem, erro
 	}
 	table := []string{}
 	ids := map[string]int{}
-	for index := range items {
-		if !shareable[index] {
-			continue
-		}
-		walkStrings(decoded[index], func(value string) {
-			if counts[value] >= 2 {
-				if _, ok := ids[value]; !ok {
-					ids[value] = len(table)
-					table = append(table, value)
-				}
-			}
-		})
-	}
 	out := make([]stagedChunkItem, 0, len(items))
 	for index, item := range items {
 		entry := stagedChunkItem{Ref: item.ref, Item: item.raw}
-		shared := false
 		if shareable[index] {
-			walkStrings(decoded[index], func(value string) {
-				if _, ok := ids[value]; ok {
+			shared := false
+			walkKeyedStrings(decoded[index], keys[index], func(value string) {
+				if counts[value] >= 2 {
 					shared = true
+					if _, ok := ids[value]; !ok {
+						ids[value] = len(table)
+						table = append(table, value)
+					}
 				}
 			})
-		}
-		if shared {
-			encoded, err := marshalStaged(replaceSharedStrings(decoded[index], ids))
-			if err != nil {
-				return nil, nil, err
+			if shared {
+				encoded, err := marshalStaged(replaceKeyedStrings(decoded[index], keys[index], ids))
+				if err != nil {
+					return nil, nil, err
+				}
+				entry.Item, entry.SharedStrings = encoded, true
 			}
-			entry.Item, entry.SharedStrings = encoded, true
 		}
 		out = append(out, entry)
 	}
 	return table, out, nil
+}
+
+// walkKeyedStrings visits string values held directly under one of keys, in
+// document order (object keys sorted).
+func walkKeyedStrings(value any, keys map[string]bool, visit func(string)) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for _, key := range sortedKeys(typed) {
+			if text, ok := typed[key].(string); ok && keys[key] {
+				visit(text)
+				continue
+			}
+			walkKeyedStrings(typed[key], keys, visit)
+		}
+	case []any:
+		for _, child := range typed {
+			walkKeyedStrings(child, keys, visit)
+		}
+	}
+}
+
+func replaceKeyedStrings(value any, keys map[string]bool, ids map[string]int) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, child := range typed {
+			if text, ok := child.(string); ok && keys[key] {
+				if id, shared := ids[text]; shared {
+					out[key] = map[string]any{"$s": id}
+					continue
+				}
+			}
+			out[key] = replaceKeyedStrings(child, keys, ids)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, child := range typed {
+			out[index] = replaceKeyedStrings(child, keys, ids)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func usesSharedStringKey(value any) bool {
@@ -865,46 +1068,6 @@ func usesSharedStringKey(value any) bool {
 		}
 	}
 	return false
-}
-
-// walkStrings visits string values in document order (object keys sorted).
-func walkStrings(value any, visit func(string)) {
-	switch typed := value.(type) {
-	case string:
-		visit(typed)
-	case map[string]any:
-		for _, key := range sortedKeys(typed) {
-			walkStrings(typed[key], visit)
-		}
-	case []any:
-		for _, child := range typed {
-			walkStrings(child, visit)
-		}
-	}
-}
-
-func replaceSharedStrings(value any, ids map[string]int) any {
-	switch typed := value.(type) {
-	case string:
-		if id, ok := ids[typed]; ok {
-			return map[string]any{"$s": id}
-		}
-		return typed
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for key, child := range typed {
-			out[key] = replaceSharedStrings(child, ids)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for index, child := range typed {
-			out[index] = replaceSharedStrings(child, ids)
-		}
-		return out
-	default:
-		return value
-	}
 }
 
 func promptSourceFromCommand(command string) (string, bool) {
@@ -933,7 +1096,7 @@ func stagedFailure(code string, message string, record *StagedReviewRecord, inpu
 
 // runStagedJudge delivers evidence that did not fit a single prompt. It returns
 // a failed result with a typed ErrorCode, never a verdict, when any part of the
-// evidence cannot be delivered and accounted for.
+// evidence cannot be delivered and accounted for within the declared limits.
 func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, commands *boundCommandRunner, deadline time.Time, env map[string]string, sandboxMode string, single *judgeInputTooLargeError) (*JudgeResult, error) {
 	limit := *opts.InputLimit
 	input := &JudgeInputRecord{
@@ -949,17 +1112,18 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	setupFailure := func(err error) (*JudgeResult, error) {
 		return stagedFailure(JudgeErrorStagedSetupFailed, "staged review setup failed: "+redactEnvValues(err.Error(), env), nil, input, boolPointer(false)), ctx.Err()
 	}
+	notStarted := func(code string, message string) (*JudgeResult, error) {
+		return stagedFailure(code, message, nil, input, boolPointer(false)), nil
+	}
 	evidence, err := buildStagedEvidence(artifact, staged.Items)
 	if err != nil {
 		return setupFailure(err)
 	}
-
-	reviewSource, ok := promptSourceFromCommand(staged.Command)
-	if !ok {
-		return setupFailure(errors.New("staged review command must render its prompt with {{ prompt:<path> }}"))
+	reviewTemplate, err := commandPromptTemplate(staged.Command, opts.Files, ctx)
+	if err != nil {
+		return setupFailure(err)
 	}
-	state := &judgeCommandState{context: ctx, files: opts.Files}
-	reviewTemplate, err := readJudgeSource(reviewSource, state)
+	verdictTemplate, err := commandPromptTemplate(opts.Command, opts.Files, ctx)
 	if err != nil {
 		return setupFailure(err)
 	}
@@ -967,13 +1131,41 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	if err != nil {
 		return setupFailure(err)
 	}
-	basePrompt, err := renderPromptTemplateInputs(ctx, string(reviewTemplate), artifact, true, harnessInputs{reviewEvidence: &emptyEvidence})
+	basePrompt, err := renderPromptTemplateInputs(ctx, reviewTemplate, artifact, true, harnessInputs{reviewEvidence: &emptyEvidence})
 	if err != nil {
 		return setupFailure(err)
 	}
-	chunks, err := evidence.planStagedChunks(sizeOf(basePrompt), limit)
+	// Every review repeats the shared context, so it must leave most of each
+	// prompt for items; otherwise padding it would multiply review calls.
+	base := sizeOf(basePrompt)
+	if percent := staged.maxSharedContextPercent(); !base.withinShare(limit, percent) {
+		return notStarted(JudgeErrorStagedEvidenceTooLarge, fmt.Sprintf("the shared scanner context (%d characters, ~%d estimated tokens) is over %d%% of the input limit", base.chars, base.tokens(), percent))
+	}
+	// Deterministic floor first: items at or above the declared severity
+	// reach the verdict in full whatever the reviews say. If they cannot fit
+	// even with every other item cleared, fail before any model call.
+	floorReviews := make(map[string]stagedItemReview, len(evidence.items))
+	for _, item := range evidence.items {
+		floorReviews[item.ref] = stagedItemReview{Ref: item.ref, Assessment: "expected", ExpectedForPurpose: true}
+	}
+	floorView, err := evidence.renderVerdictView(staged.Items, "", 0, floorReviews, nil)
 	if err != nil {
-		return stagedFailure(JudgeErrorStagedEvidenceTooLarge, err.Error(), nil, input, boolPointer(false)), nil
+		return setupFailure(err)
+	}
+	floorPrompt, err := renderPromptTemplateInputs(ctx, verdictTemplate, artifact, true, harnessInputs{scannerResults: &floorView})
+	if err != nil {
+		return setupFailure(err)
+	}
+	if floor := sizeOf(floorPrompt); !floor.fits(limit) {
+		input.Chars, input.EstimatedTokens = floor.chars, floor.tokens()
+		return notStarted(JudgeErrorStagedSynthesisTooLarge, fmt.Sprintf("the findings at or above the severity floor need a verdict prompt of at least %d characters (~%d estimated tokens) to be shown in full, over the input limit; no review was started", floor.chars, floor.tokens()))
+	}
+	chunks, err := evidence.planStagedChunks(base, limit, staged.maxItemsPerChunk())
+	if err != nil {
+		return notStarted(JudgeErrorStagedEvidenceTooLarge, err.Error())
+	}
+	if maxChunks := staged.maxChunks(); len(chunks) > maxChunks {
+		return notStarted(JudgeErrorStagedEvidenceTooLarge, fmt.Sprintf("the evidence needs %d review chunks, over the limit of %d", len(chunks), maxChunks))
 	}
 
 	record := &StagedReviewRecord{Items: len(evidence.items), Chunks: []StagedReviewChunk{}}
@@ -995,52 +1187,28 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	record.ManifestSHA256 = sha256Hex(string(manifestJSON))
 
-	// Review chunks concurrently, each through its own bound runner, then
-	// accept them strictly in chunk order.
-	outcomes := make([]stagedChunkOutcome, len(chunks))
-	runners := make([]*boundCommandRunner, len(chunks))
-	slots := make(chan struct{}, maxConcurrentStagedReviews)
-	var wait sync.WaitGroup
-	for chunkIndex, chunk := range chunks {
-		chunkEvidence, err := evidence.renderChunk(chunk, chunkIndex+1, len(chunks))
-		if err != nil {
-			return setupFailure(err)
-		}
-		refs := make([]string, 0, len(chunk.items))
-		for _, itemIndex := range chunk.items {
-			refs = append(refs, evidence.items[itemIndex].ref)
-		}
-		runners[chunkIndex] = &boundCommandRunner{ctx: commands.ctx, runner: commands.runner}
-		wait.Add(1)
-		go func(chunkIndex int, refs []string, chunkEvidence string) {
-			defer wait.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			outcomes[chunkIndex] = reviewStagedChunk(ctx, opts, artifact, runners[chunkIndex], deadline, env, sandboxMode, limit, chunkIndex, len(chunks), refs, chunkEvidence)
-		}(chunkIndex, refs, chunkEvidence)
+	outcomes, failed, err := reviewStagedChunks(ctx, opts, artifact, commands, deadline, env, sandboxMode, limit, evidence, chunks)
+	if err != nil && failed < 0 && ctx.Err() == nil {
+		return setupFailure(err)
 	}
-	wait.Wait()
-	for _, runner := range runners {
-		if runner.attempted {
-			commands.attempted = true
-		}
-		if runner.failure != nil && commands.failure == nil {
-			commands.failure = runner.failure
+	started := false
+	for _, outcome := range outcomes {
+		record.Chunks = append(record.Chunks, outcome.record)
+		// Unknown (nil) counts as started once an attempt ran.
+		if outcome.record.Attempts > 0 && (outcome.record.CommandStarted == nil || *outcome.record.CommandStarted) {
+			started = true
 		}
 	}
-
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return stagedFailure(JudgeErrorStagedReviewIncomplete, "staged review was cancelled: "+ctxErr.Error(), record, input, boolPointer(started)), ctxErr
+	}
+	if failed >= 0 {
+		outcome := outcomes[failed]
+		return stagedFailure(outcome.code, outcome.message, record, input, boolPointer(started)), err
+	}
 	reviews := make(map[string]stagedItemReview, len(evidence.items))
 	var concerns []stagedConcernView
 	for chunkIndex, outcome := range outcomes {
-		record.Chunks = append(record.Chunks, outcome.record)
-		if outcome.code != "" {
-			// Every chunk's record is kept; the first failing chunk names
-			// the typed failure.
-			for _, later := range outcomes[chunkIndex+1:] {
-				record.Chunks = append(record.Chunks, later.record)
-			}
-			return stagedFailure(outcome.code, outcome.message, record, input, outcome.record.CommandStarted), outcome.err
-		}
 		for _, item := range outcome.review.Items {
 			reviews[item.Ref] = item
 		}
@@ -1050,20 +1218,20 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	// Every item must have exactly one accepted review before a verdict.
 	if len(reviews) != len(evidence.items) {
-		return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged reviews cover %d of %d items", len(reviews), len(evidence.items)), record, input, boolPointer(true)), nil
+		return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged reviews cover %d of %d items", len(reviews), len(evidence.items)), record, input, boolPointer(started)), nil
 	}
 	sort.SliceStable(concerns, func(left, right int) bool { return concerns[left].Chunk < concerns[right].Chunk })
-	// The verdict must see every item not cleared as expected in full. If
-	// those items do not all fit one prompt, fail closed without a verdict.
+	// The verdict must see every floor item and every item not cleared in
+	// full. If those items do not all fit one prompt, fail closed.
 	view, err := evidence.renderVerdictView(staged.Items, record.ManifestSHA256, len(chunks), reviews, concerns)
 	if err != nil {
-		return stagedFailure(JudgeErrorStagedReviewIncomplete, err.Error(), record, input, boolPointer(true)), nil
+		return stagedFailure(JudgeErrorStagedReviewIncomplete, err.Error(), record, input, boolPointer(started)), nil
 	}
 	result, err := runJudgeAttempts(ctx, opts, artifact, commands, deadline, env, sandboxMode, harnessInputs{scannerResults: &view, inputLimit: &limit})
 	var tooLarge *judgeInputTooLargeError
 	if errors.As(err, &tooLarge) {
 		input.Chars, input.EstimatedTokens = tooLarge.chars, tooLarge.tokens
-		return stagedFailure(JudgeErrorStagedSynthesisTooLarge, "staged verdict prompt cannot hold every flagged item in full: "+redactEnvValues(err.Error(), env), record, input, boolPointer(false)), nil
+		return stagedFailure(JudgeErrorStagedSynthesisTooLarge, "staged verdict prompt cannot hold every flagged item in full: "+redactEnvValues(err.Error(), env), record, input, boolPointer(started)), nil
 	}
 	if result == nil {
 		return result, err
@@ -1079,6 +1247,99 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	}
 	result.stagedScannerResults = view
 	return result, err
+}
+
+// commandPromptTemplate reads the prompt template a command renders through
+// {{ prompt:<path> }}.
+func commandPromptTemplate(command string, files map[string][]byte, ctx context.Context) (string, error) {
+	source, ok := promptSourceFromCommand(command)
+	if !ok {
+		return "", errors.New("staged judge commands must render their prompt with {{ prompt:<path> }}")
+	}
+	template, err := readJudgeSource(source, &judgeCommandState{context: ctx, files: files})
+	if err != nil {
+		return "", err
+	}
+	return string(template), nil
+}
+
+// reviewStagedChunks reviews chunks concurrently, each through its own bound
+// runner. The first chunk that fails stops the rest: queued chunks never
+// start and running ones are cancelled when the runner supports it. It
+// returns every chunk's outcome in chunk order and the index of the first
+// failure, or -1.
+func reviewStagedChunks(ctx context.Context, opts JudgeOptions, artifact Artifact, commands *boundCommandRunner, deadline time.Time, env map[string]string, sandboxMode string, limit JudgeInputLimit, evidence *stagedEvidence, chunks []stagedChunk) ([]stagedChunkOutcome, int, error) {
+	reviewCtx, cancel := ctx, context.CancelFunc(func() {})
+	if _, cancellable := commands.runner.(ContextCommandRunner); cancellable {
+		reviewCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+	outcomes := make([]stagedChunkOutcome, len(chunks))
+	runners := make([]*boundCommandRunner, len(chunks))
+	slots := make(chan struct{}, maxConcurrentStagedReviews)
+	var mutex sync.Mutex
+	failed := -1
+	var wait sync.WaitGroup
+	for chunkIndex, chunk := range chunks {
+		chunkEvidence, err := evidence.renderChunk(chunk, chunkIndex+1, len(chunks))
+		if err != nil {
+			cancel()
+			wait.Wait()
+			return outcomes, -1, err
+		}
+		refs := make([]string, 0, len(chunk.items))
+		for _, itemIndex := range chunk.items {
+			refs = append(refs, evidence.items[itemIndex].ref)
+		}
+		runners[chunkIndex] = &boundCommandRunner{ctx: reviewCtx, runner: commands.runner}
+		wait.Add(1)
+		go func(chunkIndex int, refs []string, chunkEvidence string) {
+			defer wait.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			mutex.Lock()
+			stopped := failed >= 0
+			mutex.Unlock()
+			if stopped {
+				outcomes[chunkIndex] = cancelledChunk(chunkIndex, refs, "not started: an earlier chunk failed")
+				return
+			}
+			outcome := reviewStagedChunk(reviewCtx, opts, artifact, runners[chunkIndex], deadline, env, sandboxMode, limit, chunkIndex, len(chunks), refs, chunkEvidence)
+			mutex.Lock()
+			if outcome.code != "" {
+				if failed < 0 {
+					failed = chunkIndex
+					cancel()
+				} else if ctx.Err() == nil {
+					// Stopped because another chunk failed first.
+					outcome.record.Status = "cancelled"
+				}
+			}
+			mutex.Unlock()
+			outcomes[chunkIndex] = outcome
+		}(chunkIndex, refs, chunkEvidence)
+	}
+	wait.Wait()
+	for _, runner := range runners {
+		if runner.attempted {
+			commands.attempted = true
+		}
+	}
+	// Only the caller's cancellation is a run failure; cancelling siblings
+	// after a typed chunk failure is not.
+	if err := ctx.Err(); err != nil {
+		commands.failure = errors.Join(commands.failure, err)
+		return outcomes, failed, err
+	}
+	if failed >= 0 {
+		return outcomes, failed, outcomes[failed].err
+	}
+	return outcomes, -1, nil
+}
+
+func cancelledChunk(chunkIndex int, refs []string, reason string) stagedChunkOutcome {
+	refsJSON, _ := marshalStaged(refs)
+	return stagedChunkOutcome{record: StagedReviewChunk{Index: chunkIndex + 1, Items: len(refs), ItemsSHA256: sha256Hex(string(refsJSON)), CommandStarted: boolPointer(false), Status: "cancelled", Error: reason}}
 }
 
 type stagedChunkOutcome struct {
@@ -1104,10 +1365,13 @@ func reviewStagedChunk(ctx context.Context, opts JudgeOptions, artifact Artifact
 	var reviewErr string
 	for attempt := 1; attempt <= maxStagedReviewAttempts; attempt++ {
 		chunkRecord.Attempts = attempt
+		attemptStarted := time.Now()
 		outcome, err := runHarnessAttemptInputs(ctx, reviewHarness, opts.StagedReview.Command, opts.Files, true, artifact, commands, deadline, env, sandboxMode, harnessInputs{reviewEvidence: &chunkEvidence, inputLimit: &limit})
 		if err != nil {
 			chunkRecord.Error = redactEnvValues(err.Error(), env)
-			chunkRecord.CommandStarted = boolPointer(false)
+			if attempt == 1 {
+				chunkRecord.CommandStarted = boolPointer(false)
+			}
 			var tooLarge *judgeInputTooLargeError
 			if errors.As(err, &tooLarge) {
 				chunkRecord.Chars, chunkRecord.EstimatedTokens = tooLarge.chars, tooLarge.tokens
@@ -1123,18 +1387,25 @@ func reviewStagedChunk(ctx context.Context, opts JudgeOptions, artifact Artifact
 			chunkRecord.Chars, chunkRecord.EstimatedTokens = result.Input.Chars, result.Input.EstimatedTokens
 		}
 		chunkRecord.Result = result.Result
+		attemptRecord := JudgeAttempt{CommandStarted: result.CommandStarted, Status: result.Status, Error: result.Error, Result: result.Result}
 		if result.Status != "completed" {
 			reviewErr = result.Error
+			attemptRecord.DurationMs = time.Since(attemptStarted).Milliseconds()
+			chunkRecord.AttemptResults = append(chunkRecord.AttemptResults, attemptRecord)
 			if !outcome.retryable {
 				break
 			}
 			continue
 		}
 		review, err = validateChunkReview(result.Result, refs)
+		attemptRecord.DurationMs = time.Since(attemptStarted).Milliseconds()
 		if err != nil {
 			reviewErr = err.Error()
+			attemptRecord.Status, attemptRecord.Error = "invalid", reviewErr
+			chunkRecord.AttemptResults = append(chunkRecord.AttemptResults, attemptRecord)
 			continue
 		}
+		chunkRecord.AttemptResults = append(chunkRecord.AttemptResults, attemptRecord)
 		reviewErr = ""
 		break
 	}
