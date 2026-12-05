@@ -227,7 +227,8 @@ the judge's exact confinement. When a prompt exceeds `inputLimit`:
    (`"delivery": "staged"`): every scanner report minus the item arrays; one row
    per item with its index, its review, and the declared `manifest` fields
    copied verbatim; every cross-item concern; and, in `fullItems`, the complete
-   text of every floor item and every item a review did not clear. Cleared
+   text of every floor item, every item a review did not clear, and every
+   item named in a cross-item concern. Cleared
    items below the floor are present only as rows. Flagged items are never
    reduced to rows: if they do not all fit one verdict prompt, the judge fails
    with `staged_synthesis_too_large` and no verdict.

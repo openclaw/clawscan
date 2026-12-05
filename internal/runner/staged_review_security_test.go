@@ -363,3 +363,44 @@ func TestCodeExcerptsStayInlineAndRetriesKeepTheirFirstOutput(t *testing.T) {
 		t.Fatalf("attempt results = %+v", first)
 	}
 }
+
+// Items a review relates in a cross-item concern reach the verdict in full,
+// even when each was cleared on its own and is below the floor.
+func TestCrossItemConcernItemsReachTheVerdictInFull(t *testing.T) {
+	var concerned []string
+	fake := &stagedFake{t: t, review: func(chunk stagedChunkEvidence) map[string]any {
+		review := clearingReviewer(chunk)
+		var low []string
+		for _, item := range chunk.Items {
+			var fields struct {
+				Severity string `json:"severity"`
+			}
+			_ = json.Unmarshal(item.Item, &fields)
+			if fields.Severity == "low" && len(low) < 2 {
+				low = append(low, item.Ref)
+			}
+		}
+		if chunk.Chunk.Index == 1 && len(low) == 2 {
+			concerned = low
+			review["cross_item_concerns"] = []any{map[string]any{"refs": low, "concern": "reads a token, then posts it"}}
+		}
+		return review
+	}}
+	result, err := RunJudge(clawhubStagedOptions(t), largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
+	if err != nil || result.Status != "completed" || len(concerned) != 2 {
+		t.Fatalf("result = %+v, err = %v, concerned = %v", result, err, concerned)
+	}
+	var view stagedVerdictView
+	if err := json.Unmarshal([]byte(lastJSONBlock(t, fake.verdictPrompts[0])), &view); err != nil {
+		t.Fatal(err)
+	}
+	full := map[string]bool{}
+	for _, item := range view.FullItems {
+		full[item.Ref] = true
+	}
+	for _, ref := range concerned {
+		if !full[ref] {
+			t.Fatalf("concerned item %s is not in full", ref)
+		}
+	}
+}

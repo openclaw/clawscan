@@ -821,6 +821,14 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 	var order []*stagedTableRows
 	tables := map[string]*stagedTableRows{}
 	var full []stagedItem
+	// Items a review related in a cross-item concern keep their full text so
+	// the verdict can weigh the combination itself.
+	concerned := map[string]bool{}
+	for _, concern := range concerns {
+		for _, ref := range concern.Refs {
+			concerned[ref] = true
+		}
+	}
 	for _, item := range evidence.items {
 		review, ok := reviews[item.ref]
 		if !ok {
@@ -855,7 +863,7 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 		}
 		table.byGroup[item.group] = append(table.byGroup[item.group], cells)
 		table.reviews[item.group] = append(table.reviews[item.group], reviewCells)
-		if needsFullItem(item, review) {
+		if needsFullItem(item, review) || concerned[item.ref] {
 			full = append(full, item)
 		}
 	}

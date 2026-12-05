@@ -362,6 +362,12 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 			wantFull[fmt.Sprintf("skillspector:issues#%d", index)] = true
 		}
 	}
+	// Items named in a cross-item concern are repeated in full too.
+	for _, concern := range view.CrossItemConcerns {
+		for _, ref := range concern.Refs {
+			wantFull[ref] = true
+		}
+	}
 	flagged := map[string]bool{}
 	for _, item := range view.FullItems {
 		var restored any
