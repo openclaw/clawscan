@@ -149,12 +149,16 @@ judge:
   evidenceOnly: true
   command: ...
   inputLimit:
-    maxChars: 1000000          # Unicode characters
-    maxEstimatedTokens: 200000 # ASCII bytes / 3 plus one per non-ASCII byte
+    maxChars: 1048576          # Unicode characters; decides when to stage
   stagedReview:
     enabled: false             # enable only after a real-model qualification
     prompt: evidence-review.md
     outputSchema: evidence-review.schema.json
+    verdictNotes: evidence-judge-staged.md  # rendered into {{ staged_notes }}
+    inputLimit:                # every staged prompt
+      maxChars: 1000000
+      maxEstimatedTokens: 200000
+    usageGuard: ...            # appended to the staged commands only
     maxChunks: 8
     maxItemsPerChunk: 400
     maxSharedContextPercent: 25
@@ -169,26 +173,38 @@ judge:
         shareKeys: [pattern, explanation, remediation]
 ```
 
-ClawScan measures every rendered prompt. A prompt over `inputLimit` is never
-sent. Unless staged review is enabled, the judge then fails closed with
+ClawScan measures every rendered prompt in Unicode characters, as the Codex
+app-server does. A prompt over the judge's `inputLimit` is never sent. Unless
+staged review is enabled, the judge then fails closed with
 `judge.errorCode: input_too_large` and no model call; `judge.input` records the
-prompt size and the limit. A prompt that fits is sent unchanged.
+prompt size and the limit. A prompt that fits is sent unchanged: same bytes,
+same command.
 
-The token estimate counts every non-ASCII byte as a token, which is a hard upper
-bound for byte-level BPE, and ASCII at three bytes per token. Ordinary code and
-JSON run near four; adversarial ASCII (random text, hex, punctuation) can run
-at 1.35 to 2, so a prompt can still exceed the model window. Codex 0.164 then
-returns `context_length_exceeded` and exits non-zero, which fails the judge.
-Codex compacts context mid-turn only after a follow-up tool call once the
-thread reaches 90% of the window (244,800 of `gpt-6.1-sol`'s 272,000 tokens);
-`codex exec` cannot disable that. The ClawHub judge command therefore checks
-the token usage Codex reports in `turn.completed` and fails closed (exit 75,
-output removed) at 244,800 tokens or more.
+The estimated-token dimension (`maxEstimatedTokens`) counts plain ASCII at three
+bytes per token and every raw non-ASCII byte or `\uXXXX` escape byte as one
+token. It is an estimate, not a bound: ordinary code and JSON run near four
+bytes per token, but adversarial ASCII (random text, hex, punctuation) can run
+at 1.35 to 2. A prompt over the model window makes Codex 0.164 fail the turn
+with `context_length_exceeded` and exit non-zero, which fails the judge.
+
+Codex 0.164 compacts context during a turn only before a follow-up model
+request (after a tool call or queued input), once the thread's reported usage
+reaches 90% of the window (244,800 of `gpt-6.1-sol`'s 272,000 tokens). A turn
+whose only model request returns the final answer is not compacted, and a
+first request over the window fails rather than compacts; `codex exec` cannot
+disable compaction. A staged review's `usageGuard` is appended to the staged
+review and verdict commands only; the ClawHub guard fails closed when Codex
+reports 244,800 or more tokens and its events show a follow-up request (a tool
+item or more than one agent message). Tool calls that `codex exec --json` does
+not report as items are not visible to it.
 
 ### Staged review
 
 `stagedReview` runs only when `enabled: true`, and requires `evidenceOnly` and
-`inputLimit`. `maxChunks` (8), `maxItemsPerChunk` (400) and
+the judge's `inputLimit`, which decides when a single prompt is too large.
+`stagedReview.inputLimit` bounds every staged prompt (default: the judge's). The
+staged verdict prompt renders `verdictNotes` into the template's
+`{{ staged_notes }}`; every other prompt renders that placeholder as nothing. `maxChunks` (8), `maxItemsPerChunk` (400) and
 `maxSharedContextPercent` (25) are ceilings that a profile may only lower.
 Enable it only after a real-model qualification: retained large
 reports, a benign large-skill control set, and a red-team set with planted
@@ -282,11 +298,13 @@ The Codex app-server refuses a turn whose text inputs add up to more than
 1,048,576 characters (`MAX_USER_INPUT_TEXT_CHARS`, codex-cli 0.164.0), and
 `gpt-6.1-sol` has a 272,000-token default context window, some of which the
 Codex instructions, reasoning and output need. The ClawHub profiles therefore
-declare `inputLimit` (1,000,000 characters, 200,000 estimated tokens), check
-Codex's reported token usage, and carry a `stagedReview` configuration that is
-**disabled**: until a real-model qualification enables it, evidence over the
-limit fails fast with `input_too_large`. Its floor is SkillSpector `high` and
-`critical` issues and A.I.G `error` results.
+declare `inputLimit.maxChars: 1048576`, the app-server's own limit (it refuses
+only above it), so every prompt Codex accepts is sent exactly as before and a
+prompt Codex would refuse fails with `input_too_large` before any model call.
+Their `stagedReview` configuration is **disabled** until a real-model
+qualification; it bounds staged prompts at 1,000,000 characters and 200,000
+estimated tokens, guards the staged commands against compaction, and floors
+SkillSpector `high` and `critical` issues and A.I.G `error` results.
 
 ## ClawHub Decisions judge
 

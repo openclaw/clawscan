@@ -22,7 +22,7 @@ var clawhubJudgeLimit = JudgeInputLimit{MaxChars: 1_000_000, MaxEstimatedTokens:
 func clawhubStagedFiles(t *testing.T) map[string][]byte {
 	t.Helper()
 	files := map[string][]byte{}
-	for _, name := range []string{"evidence-judge.md", "evidence-judge.schema.json", "evidence-review.md", "evidence-review.schema.json"} {
+	for _, name := range []string{"evidence-judge.md", "evidence-judge.schema.json", "evidence-review.md", "evidence-review.schema.json", "evidence-judge-staged.md"} {
 		content, err := os.ReadFile(filepath.Join("..", "profiles", "clawhub", name))
 		if err != nil {
 			t.Fatal(err)
@@ -39,7 +39,9 @@ func clawhubStagedOptions(t *testing.T) JudgeOptions {
 		EvidenceOnly: true,
 		InputLimit:   &clawhubJudgeLimit,
 		StagedReview: &StagedReviewOptions{
-			Command: "review --output-schema {{ output_schema:evidence-review.schema.json }} --prompt {{ prompt:evidence-review.md }}",
+			Command:        "review --output-schema {{ output_schema:evidence-review.schema.json }} --prompt {{ prompt:evidence-review.md }}",
+			VerdictCommand: "judge --output-schema {{ output_schema:evidence-judge.schema.json }} --prompt {{ prompt:evidence-judge.md }} --staged",
+			VerdictNotes:   "evidence-judge-staged.md",
 			Items: []StagedItemSpec{
 				{Scanner: "skillspector", Path: "issues", GroupBy: "location.file", Manifest: []string{"id", "severity", "category", "finding", "location", "occurrences"}, FullWhen: []StagedFieldMatch{{Path: "severity", Values: []string{"high", "critical"}}}, ShareKeys: []string{"pattern", "explanation", "remediation"}},
 				{Scanner: "aig", Path: "runs.*.results", GroupBy: "locations.0.physicalLocation.artifactLocation.uri", Manifest: []string{"ruleId", "level", "message.text", "locations"}, FullWhen: []StagedFieldMatch{{Path: "level", Values: []string{"error"}}}},

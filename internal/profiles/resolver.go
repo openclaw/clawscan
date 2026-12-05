@@ -17,7 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-//go:embed clawhub-template/clawscan.yml clawhub/clawscan.yml clawhub/prompt.md clawhub/decisions.md clawhub/output.schema.json clawhub/overview.md clawhub/overview.schema.json clawhub/evidence-judge.md clawhub/evidence-judge.schema.json clawhub/evidence-overview.md clawhub/evidence-review.md clawhub/evidence-review.schema.json openclaw-install-policy/clawscan.yml
+//go:embed clawhub-template/clawscan.yml clawhub/clawscan.yml clawhub/prompt.md clawhub/decisions.md clawhub/output.schema.json clawhub/overview.md clawhub/overview.schema.json clawhub/evidence-judge.md clawhub/evidence-judge.schema.json clawhub/evidence-overview.md clawhub/evidence-review.md clawhub/evidence-review.schema.json clawhub/evidence-judge-staged.md openclaw-install-policy/clawscan.yml
 var builtinFiles embed.FS
 
 var builtinProfileConfigPaths = []string{
@@ -163,9 +163,16 @@ type JudgeInputLimit struct {
 // {{ output_schema:... }} placeholders swapped for Prompt and OutputSchema, so
 // it keeps exactly the judge's confinement.
 type StagedReview struct {
-	Enabled                 bool               `yaml:"enabled"`
-	Prompt                  string             `yaml:"prompt"`
-	OutputSchema            string             `yaml:"outputSchema"`
+	Enabled      bool   `yaml:"enabled"`
+	Prompt       string `yaml:"prompt"`
+	OutputSchema string `yaml:"outputSchema"`
+	// VerdictNotes is rendered into {{ staged_notes }} of the staged verdict
+	// prompt only; single prompts render it as nothing.
+	VerdictNotes string `yaml:"verdictNotes,omitempty"`
+	// InputLimit bounds every staged prompt; it defaults to the judge's.
+	InputLimit *JudgeInputLimit `yaml:"inputLimit,omitempty"`
+	// UsageGuard is appended to the staged review and verdict commands only.
+	UsageGuard              string             `yaml:"usageGuard,omitempty"`
 	MaxChunks               int                `yaml:"maxChunks,omitempty"`
 	MaxItemsPerChunk        int                `yaml:"maxItemsPerChunk,omitempty"`
 	MaxSharedContextPercent int                `yaml:"maxSharedContextPercent,omitempty"`
@@ -526,6 +533,7 @@ func loadBuiltinProfileFiles() (map[string][]byte, error) {
 		"clawhub/evidence-overview.md",
 		"clawhub/evidence-review.md",
 		"clawhub/evidence-review.schema.json",
+		"clawhub/evidence-judge-staged.md",
 	}
 	files := map[string][]byte{}
 	for _, path := range paths {
@@ -922,11 +930,20 @@ func applyJudgeInputLimit(opts *runner.Options, intent cliIntent, selected resol
 		if err != nil {
 			return
 		}
+		guard := ""
+		if strings.TrimSpace(judge.StagedReview.UsageGuard) != "" {
+			guard = " " + judge.StagedReview.UsageGuard
+		}
 		staged := &runner.StagedReviewOptions{
-			Command:                 resolveJudgePaths(command, selected.configDir),
+			Command:                 resolveJudgePaths(command+guard, selected.configDir),
+			VerdictCommand:          resolveJudgePaths(judge.Command+guard, selected.configDir),
+			VerdictNotes:            resolveConfigPath(judge.StagedReview.VerdictNotes, selected.configDir),
 			MaxChunks:               judge.StagedReview.MaxChunks,
 			MaxItemsPerChunk:        judge.StagedReview.MaxItemsPerChunk,
 			MaxSharedContextPercent: judge.StagedReview.MaxSharedContextPercent,
+		}
+		if limit := judge.StagedReview.InputLimit; limit != nil {
+			staged.InputLimit = &runner.JudgeInputLimit{MaxChars: limit.MaxChars, MaxEstimatedTokens: limit.MaxEstimatedTokens}
 		}
 		for _, item := range judge.StagedReview.Items {
 			spec := runner.StagedItemSpec{
@@ -964,7 +981,10 @@ func validateJudgeStaging(name string, judge *Judge) error {
 	if strings.TrimSpace(staged.Prompt) == "" || strings.TrimSpace(staged.OutputSchema) == "" {
 		return fmt.Errorf("Profile %s judge stagedReview must name its prompt and outputSchema", name)
 	}
-	if strings.ContainsAny(staged.Prompt+staged.OutputSchema, "{}") {
+	if limit := staged.InputLimit; limit != nil && (limit.MaxChars < 0 || limit.MaxEstimatedTokens < 0 || (limit.MaxChars == 0 && limit.MaxEstimatedTokens == 0)) {
+		return fmt.Errorf("Profile %s judge stagedReview inputLimit must set a positive maxChars or maxEstimatedTokens", name)
+	}
+	if strings.ContainsAny(staged.Prompt+staged.OutputSchema+staged.VerdictNotes, "{}") {
 		return fmt.Errorf("Profile %s judge stagedReview prompt and outputSchema must be paths", name)
 	}
 	if _, err := stagedReviewCommand(judge.Command, *staged); err != nil {

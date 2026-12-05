@@ -53,16 +53,7 @@ profiles:
         --output-last-message {{ output }}
         --ephemeral
         --json
-        - < {{ prompt:../clawhub/evidence-judge.md }} > {{ workspace }}/codex-events.jsonl;
-        codex_status=$?; cat {{ workspace }}/codex-events.jsonl;
-        [ "$codex_status" -eq 0 ] || exit "$codex_status";
-        awk 'BEGIN { total = -1 }
-        /"type":"turn.completed"/ { total = 0;
-        if (match($0, /"input_tokens":[0-9]+/)) total += substr($0, RSTART + 15, RLENGTH - 15);
-        if (match($0, /"output_tokens":[0-9]+/)) total += substr($0, RSTART + 16, RLENGTH - 16) }
-        END { exit !(total >= 0 && total < 244800) }' {{ workspace }}/codex-events.jsonl
-        || { echo "ClawScan judge: Codex used 244,800 or more tokens, where it may compact the evidence; failing closed" >&2;
-        rm -f {{ output }}; exit 75; }
+        - < {{ prompt:../clawhub/evidence-judge.md }}
     overview:
       evidenceOnly: true
       command: >-

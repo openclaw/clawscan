@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Never send a judge prompt larger than the judge declares. Profiles can declare `judge.inputLimit`; an oversized prompt fails closed with `judge.errorCode: input_too_large` and no model call. The `clawhub` and `clawhub-aig` profiles declare 1,000,000 characters / 200,000 estimated tokens (non-ASCII bytes count as tokens) and their Codex judge command fails closed when Codex reports 244,800 or more tokens, where it may compact context. Optional `judge.stagedReview` (off by default, and off in the built-in profiles until a real-model qualification) reviews oversized evidence in bounded, equally confined chunks with a deterministic severity floor, a chunk cap and typed fail-closed errors.
+- Never send a judge prompt larger than the judge declares. Profiles can declare `judge.inputLimit`; an oversized prompt fails closed with `judge.errorCode: input_too_large` and no model call. The `clawhub` and `clawhub-aig` profiles declare 1,048,576 characters, the Codex app-server's own refusal point, so prompts Codex accepts are sent byte-for-byte as before. Optional `judge.stagedReview` (off by default, and off in the built-in profiles until a real-model qualification) reviews oversized evidence in bounded, equally confined chunks with a deterministic severity floor, chunk caps, a staged-only compaction guard and typed fail-closed errors.
 - Upgrade the SkillSpector runtime to v2.13.7. A scanner budget that leaves a reference partially inspected no longer creates a HIGH `AE1` finding on its own; the report still records the gap.
 
 ## 0.4.0 - 2026-11-25

@@ -520,6 +520,29 @@
                   }
                 }
               }
+            },
+            "verdictNotes": {
+              "type": "string",
+              "description": "Prompt file rendered into {{ staged_notes }} of the staged verdict prompt only."
+            },
+            "inputLimit": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Bounds every staged prompt; defaults to the judge's inputLimit.",
+              "properties": {
+                "maxChars": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxEstimatedTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "usageGuard": {
+              "type": "string",
+              "description": "Shell text appended to the staged review and staged verdict commands only."
             }
           }
         }

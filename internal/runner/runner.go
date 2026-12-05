@@ -1175,7 +1175,7 @@ func scannerResultContext(ctx context.Context, opts Options, scanner string, tar
 	return scannerRunner.RunScanner(scanner, target.resolvedPath, startedAt)
 }
 
-var promptPlaceholderPattern = regexp.MustCompile(`\{\{\s*(scanners\.([a-zA-Z0-9_-]+)|scanner_results|run_context|target\.files|judge\.result|review_evidence)\s*\}\}`)
+var promptPlaceholderPattern = regexp.MustCompile(`\{\{\s*(scanners\.([a-zA-Z0-9_-]+)|scanner_results|run_context|target\.files|judge\.result|review_evidence|staged_notes)\s*\}\}`)
 var judgePlaceholderPattern = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)(?::([^}]+))?\s*\}\}`)
 
 const maxTargetFileBytes = 64 * 1024
@@ -1237,7 +1237,11 @@ func renderPromptTemplateContext(ctx context.Context, template string, artifact 
 type harnessInputs struct {
 	scannerResults *string
 	reviewEvidence *string
-	inputLimit     *JudgeInputLimit
+	// stagedNotes renders {{ staged_notes }} in a staged verdict prompt; every
+	// other prompt renders it as nothing, so a template that only gains the
+	// placeholder renders byte-identical single prompts.
+	stagedNotes *string
+	inputLimit  *JudgeInputLimit
 }
 
 func renderPromptTemplateInputs(ctx context.Context, template string, artifact Artifact, evidenceOnly bool, inputs harnessInputs) (string, error) {
@@ -1274,6 +1278,12 @@ func renderPromptTemplateInputs(ctx context.Context, template string, artifact A
 				return match
 			}
 			return rendered
+		}
+		if parts[1] == "staged_notes" {
+			if inputs.stagedNotes == nil {
+				return ""
+			}
+			return *inputs.stagedNotes
 		}
 		if parts[1] == "review_evidence" {
 			if inputs.reviewEvidence == nil {

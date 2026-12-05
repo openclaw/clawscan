@@ -71,12 +71,14 @@ const (
 	maxStagedCrossItemConcerns     = 20
 	maxStagedCrossItemConcernRefs  = 20
 
-	// estimatedASCIIBytesPerToken applies to ASCII only. Compact JSON of
-	// large SkillSpector reports averages about 3.8 bytes per token (o200k);
-	// adversarial ASCII (random printable text, hex, punctuation) can run at
-	// 1.35-2 bytes per token, which the Codex command's token-usage check
-	// catches (see docs/judge.md). Every non-ASCII byte counts as a token,
-	// which is a hard upper bound for byte-level BPE.
+	// estimatedASCIIBytesPerToken applies to plain ASCII only, and it is an
+	// estimate, not a bound: compact JSON of large SkillSpector reports
+	// averages about 3.8 bytes per token (o200k), but adversarial ASCII
+	// (random printable text, hex, punctuation) can run at 1.35-2. Raw
+	// non-ASCII bytes and JSON \uXXXX escapes count one token per byte, which
+	// bounds those bytes under byte-level BPE (scanner JSON usually carries
+	// non-Latin text as \uXXXX escapes, which tokenize at about 3.5 tokens
+	// each).
 	estimatedASCIIBytesPerToken = 3
 
 	// maxStagedReviewAttempts mirrors maxJudgeAttempts: a review that exits
@@ -112,10 +114,11 @@ func measurePrompt(prompt string) (chars int, tokens int) {
 	return size.chars, size.tokens()
 }
 
-// estimateTokens is a conservative token estimate: ASCII bytes / 3 plus one
-// token per non-ASCII byte.
-func estimateTokens(asciiBytes int, otherBytes int) int {
-	return (asciiBytes+estimatedASCIIBytesPerToken-1)/estimatedASCIIBytesPerToken + otherBytes
+// estimateTokens estimates prompt tokens: plain ASCII bytes / 3 plus one
+// token per byte of non-ASCII text or \uXXXX escapes. It is used only to size
+// staged prompts; see estimatedASCIIBytesPerToken for its limits.
+func estimateTokens(asciiBytes int, perByteBytes int) int {
+	return (asciiBytes+estimatedASCIIBytesPerToken-1)/estimatedASCIIBytesPerToken + perByteBytes
 }
 
 type judgeInputTooLargeError struct {
@@ -156,6 +159,15 @@ type StagedReviewOptions struct {
 	// MaxSharedContextPercent bounds the shared scanner context, which every
 	// review repeats, as a share of the input limit (at most 25).
 	MaxSharedContextPercent int
+	// InputLimit bounds every staged review and staged verdict prompt. It
+	// defaults to the judge's InputLimit, which only decides when to stage.
+	InputLimit *JudgeInputLimit
+	// VerdictCommand runs the staged verdict; it defaults to the judge
+	// command. Single-prompt runs always use the judge command unchanged.
+	VerdictCommand string
+	// VerdictNotes is a prompt file rendered into {{ staged_notes }} of the
+	// staged verdict prompt only.
+	VerdictNotes string
 }
 
 // The defaults are also hard ceilings: a profile may lower them, never raise
@@ -490,13 +502,30 @@ type promptSize struct {
 func sizeOf(value string) promptSize {
 	size := promptSize{chars: utf8.RuneCountInString(value)}
 	for index := 0; index < len(value); index++ {
-		if value[index] < utf8.RuneSelf {
-			size.asciiBytes++
-		} else {
+		switch {
+		case value[index] >= utf8.RuneSelf:
 			size.otherBytes++
+		case value[index] == '\\' && isUnicodeEscape(value[index:]):
+			size.otherBytes += 6
+			index += 5
+		default:
+			size.asciiBytes++
 		}
 	}
 	return size
+}
+
+// isUnicodeEscape reports whether value starts with a JSON \uXXXX escape.
+func isUnicodeEscape(value string) bool {
+	if len(value) < 6 || value[1] != 'u' {
+		return false
+	}
+	for _, digit := range value[2:6] {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", digit) {
+			return false
+		}
+	}
+	return true
 }
 
 func (size promptSize) plus(other promptSize) promptSize {
@@ -1107,6 +1136,13 @@ func stagedFailure(code string, message string, record *StagedReviewRecord, inpu
 // evidence cannot be delivered and accounted for within the declared limits.
 func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, commands *boundCommandRunner, deadline time.Time, env map[string]string, sandboxMode string, single *judgeInputTooLargeError) (*JudgeResult, error) {
 	limit := *opts.InputLimit
+	if opts.StagedReview.InputLimit != nil {
+		limit = *opts.StagedReview.InputLimit
+	}
+	verdictOpts := opts
+	if opts.StagedReview.VerdictCommand != "" {
+		verdictOpts.Command = opts.StagedReview.VerdictCommand
+	}
 	input := &JudgeInputRecord{
 		Delivery:              judgeDeliveryStaged,
 		MaxChars:              limit.MaxChars,
@@ -1131,9 +1167,19 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	if err != nil {
 		return setupFailure(err)
 	}
-	verdictTemplate, err := commandPromptTemplate(opts.Command, opts.Files, ctx)
+	verdictTemplate, err := commandPromptTemplate(verdictOpts.Command, opts.Files, ctx)
 	if err != nil {
 		return setupFailure(err)
+	}
+	var stagedNotes *string
+	if path := opts.StagedReview.VerdictNotes; path != "" {
+		content, err := readJudgeSource(path, &judgeCommandState{context: ctx, files: opts.Files})
+		if err != nil {
+			return setupFailure(err)
+		}
+		// The template carries "\n{{ staged_notes }}\n" between paragraphs.
+		notes := "\n" + strings.TrimRight(string(content), "\n") + "\n"
+		stagedNotes = &notes
 	}
 	emptyEvidence, err := evidence.renderChunk(stagedChunk{}, 0, 0)
 	if err != nil {
@@ -1160,7 +1206,7 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	if err != nil {
 		return setupFailure(err)
 	}
-	floorPrompt, err := renderPromptTemplateInputs(ctx, verdictTemplate, artifact, true, harnessInputs{scannerResults: &floorView})
+	floorPrompt, err := renderPromptTemplateInputs(ctx, verdictTemplate, artifact, true, harnessInputs{scannerResults: &floorView, stagedNotes: stagedNotes})
 	if err != nil {
 		return setupFailure(err)
 	}
@@ -1235,7 +1281,7 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 	if err != nil {
 		return stagedFailure(JudgeErrorStagedReviewIncomplete, err.Error(), record, input, boolPointer(started)), nil
 	}
-	result, err := runJudgeAttempts(ctx, opts, artifact, commands, deadline, env, sandboxMode, harnessInputs{scannerResults: &view, inputLimit: &limit})
+	result, err := runJudgeAttempts(ctx, verdictOpts, artifact, commands, deadline, env, sandboxMode, harnessInputs{scannerResults: &view, stagedNotes: stagedNotes, inputLimit: &limit})
 	var tooLarge *judgeInputTooLargeError
 	if errors.As(err, &tooLarge) {
 		input.Chars, input.EstimatedTokens = tooLarge.chars, tooLarge.tokens
