@@ -67,63 +67,63 @@ profiles:
         --output-last-message {{ output }}
         --ephemeral
         --json
-        - < {{ prompt:evidence-judge.md }}
+        - < {{ prompt:evidence-judge.md }} > {{ workspace }}/codex-events.jsonl;
+        codex_status=$?; cat {{ workspace }}/codex-events.jsonl;
+        [ "$codex_status" -eq 0 ] || exit "$codex_status";
+        awk 'BEGIN { total = -1 }
+        /"type":"turn.completed"/ { total = 0;
+        if (match($0, /"input_tokens":[0-9]+/)) total += substr($0, RSTART + 15, RLENGTH - 15);
+        if (match($0, /"output_tokens":[0-9]+/)) total += substr($0, RSTART + 16, RLENGTH - 16) }
+        END { exit !(total >= 0 && total < 244800) }' {{ workspace }}/codex-events.jsonl
+        || { echo "ClawScan judge: Codex used 244,800 or more tokens, where it may compact the evidence; failing closed" >&2;
+        rm -f {{ output }}; exit 75; }
       # The Codex app-server refuses a turn whose text exceeds 1,048,576
       # characters, and gpt-6.1-sol's default context window is 272,000
       # tokens, part of which Codex instructions and the reasoning and output
-      # need. A prompt over this limit is never sent: its evidence is staged
-      # below. Tokens are estimated as UTF-8 bytes / 3 (conservative).
+      # need. A prompt over this limit is never sent. Tokens are estimated as
+      # ASCII bytes / 3 plus one per non-ASCII byte; the command above also
+      # fails closed if Codex reports 244,800 or more tokens (90% of the
+      # window, where Codex 0.164 may compact context mid-turn).
       inputLimit:
         maxChars: 1000000
         maxEstimatedTokens: 200000
-      # Evidence over inputLimit is reviewed in bounded chunks by a command
-      # with exactly the same confinement, then judged once with every item's
-      # identity, location and review, the full item for every item not
-      # cleared, and every scanner report minus the item arrays. Anything
-      # that cannot be delivered fails the judge closed. See docs/judge.md.
+      # Staged review of evidence over inputLimit. OFF: enable only after a
+      # real-model qualification (docs/judge.md). While off, a prompt over
+      # inputLimit fails with judge.errorCode input_too_large and no model
+      # call. The review command is the judge command above with only its
+      # prompt and output schema swapped.
       stagedReview:
-        command: >-
-          [ -n "$CODEX_API_KEY" ] || export CODEX_API_KEY="$OPENAI_API_KEY";
-          codex exec --cd {{ workspace }}
-          --model gpt-6.1-sol
-          --sandbox read-only
-          --skip-git-repo-check
-          --ignore-user-config
-          -c approval_policy=never
-          -c model_reasoning_effort=high
-          -c 'service_tier="default"'
-          -c 'shell_environment_policy.inherit="core"'
-          -c shell_environment_policy.ignore_default_excludes=false
-          --disable shell_tool --disable unified_exec --disable view_image
-          --disable multi_agent --disable goals --disable apps --disable plugins
-          --disable browser_use --disable computer_use --disable image_generation
-          --disable hooks --disable code_mode_host --disable multi_agent_v2
-          --disable sleep_tool
-          -c web_search=disabled
-          -c skills.include_instructions=false
-          ${OPENAI_BASE_URL:+-c model_provider=clawscan
-          -c model_providers.clawscan.name=ClawScan
-          -c model_providers.clawscan.base_url=$OPENAI_BASE_URL
-          -c model_providers.clawscan.env_key=CODEX_API_KEY
-          -c model_providers.clawscan.wire_api=responses}
-          --output-schema {{ output_schema:evidence-review.schema.json }}
-          --output-last-message {{ output }}
-          --ephemeral
-          --json
-          - < {{ prompt:evidence-review.md }}
+        enabled: false
+        prompt: evidence-review.md
+        outputSchema: evidence-review.schema.json
+        maxChunks: 8
+        maxItemsPerChunk: 400
+        maxSharedContextPercent: 25
         items:
           - scanner: skillspector
             path: issues
             groupBy: location.file
             manifest: [id, severity, category, finding, location, occurrences]
+            # Deterministic floor: these reach the verdict in full whatever
+            # the chunk review says.
+            fullWhen:
+              - path: severity
+                values: [high, critical]
+            shareKeys: [pattern, explanation, remediation]
           - scanner: aig
             path: runs.*.results
             groupBy: locations.0.physicalLocation.artifactLocation.uri
             manifest: [ruleId, level, message.text, locations]
+            fullWhen:
+              - path: level
+                values: [error]
           - scanner: aig-mcp
             path: runs.*.results
             groupBy: locations.0.physicalLocation.artifactLocation.uri
             manifest: [ruleId, level, message.text, locations]
+            fullWhen:
+              - path: level
+                values: [error]
     overview: &evidence-overview
       evidenceOnly: true
       command: >-

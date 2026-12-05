@@ -40,10 +40,12 @@
             "maximum": 1
           },
           "note": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 160
           }
         }
-      }
+      },
+      "maxItems": 400
     },
     "cross_item_concerns": {
       "type": "array",
@@ -59,13 +61,17 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "maxItems": 20,
+            "minItems": 1
           },
           "concern": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 160
           }
         }
-      }
+      },
+      "maxItems": 20
     }
   }
 }

@@ -406,7 +406,7 @@
         "inputLimit": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Largest prompt the profile's own judge command accepts. A larger prompt is never sent; the judge stages evidence or fails closed with a typed judge.errorCode.",
+          "description": "Largest prompt the profile's own judge command accepts, in characters and estimated tokens (ASCII bytes / 3 plus one per non-ASCII byte). A larger prompt is never sent; the judge stages evidence (if enabled) or fails closed with judge.errorCode input_too_large.",
           "properties": {
             "maxChars": {
               "type": "integer",
@@ -423,19 +423,49 @@
         "stagedReview": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["command"],
-          "description": "Deliver evidence over inputLimit in bounded review chunks before one verdict prompt. Requires evidenceOnly and inputLimit.",
+          "required": [
+            "prompt",
+            "outputSchema"
+          ],
+          "description": "Staged review of evidence over inputLimit. Off unless enabled; enable only after a real-model qualification. Requires evidenceOnly and inputLimit. The review command is the judge command with only its prompt and output schema swapped.",
           "properties": {
-            "command": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Run staged review. Default false."
+            },
+            "prompt": {
               "type": "string",
-              "description": "Reviews one chunk; renders {{ review_evidence }} through {{ prompt:<path> }}. Keep it as confined as the verdict command."
+              "description": "Review prompt path; it renders {{ review_evidence }}."
+            },
+            "outputSchema": {
+              "type": "string",
+              "description": "Review output schema path."
+            },
+            "maxChunks": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Most review commands per run (default 8)."
+            },
+            "maxItemsPerChunk": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Most items per review (default 400)."
+            },
+            "maxSharedContextPercent": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Most of the input limit the shared scanner context may take (default 25)."
             },
             "items": {
               "type": "array",
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["scanner", "path"],
+                "required": [
+                  "scanner",
+                  "path"
+                ],
                 "properties": {
                   "scanner": {
                     "type": "string"
@@ -453,7 +483,38 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Dotted paths inside an item copied verbatim into its verdict manifest row."
+                    "description": "Dotted paths inside an item copied verbatim into its verdict row."
+                  },
+                  "fullWhen": {
+                    "type": "array",
+                    "description": "Deterministic floor: matching items reach the verdict in full whatever the review says.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "path",
+                        "values"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "values": {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "shareKeys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Object keys whose long repeated strings may be written once in the verdict view's strings table. Code excerpts should not be listed."
                   }
                 }
               }

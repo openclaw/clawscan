@@ -158,16 +158,47 @@ type JudgeInputLimit struct {
 	MaxEstimatedTokens int `yaml:"maxEstimatedTokens"`
 }
 
+// StagedReview configures staged evidence review. It runs only when Enabled;
+// the review command is the judge command with its {{ prompt:... }} and
+// {{ output_schema:... }} placeholders swapped for Prompt and OutputSchema, so
+// it keeps exactly the judge's confinement.
 type StagedReview struct {
-	Command string             `yaml:"command"`
-	Items   []StagedReviewItem `yaml:"items"`
+	Enabled                 bool               `yaml:"enabled"`
+	Prompt                  string             `yaml:"prompt"`
+	OutputSchema            string             `yaml:"outputSchema"`
+	MaxChunks               int                `yaml:"maxChunks,omitempty"`
+	MaxItemsPerChunk        int                `yaml:"maxItemsPerChunk,omitempty"`
+	MaxSharedContextPercent int                `yaml:"maxSharedContextPercent,omitempty"`
+	Items                   []StagedReviewItem `yaml:"items"`
 }
 
 type StagedReviewItem struct {
-	Scanner  string   `yaml:"scanner"`
-	Path     string   `yaml:"path"`
-	GroupBy  string   `yaml:"groupBy,omitempty"`
-	Manifest []string `yaml:"manifest,omitempty"`
+	Scanner   string             `yaml:"scanner"`
+	Path      string             `yaml:"path"`
+	GroupBy   string             `yaml:"groupBy,omitempty"`
+	Manifest  []string           `yaml:"manifest,omitempty"`
+	FullWhen  []StagedFieldMatch `yaml:"fullWhen,omitempty"`
+	ShareKeys []string           `yaml:"shareKeys,omitempty"`
+}
+
+type StagedFieldMatch struct {
+	Path   string   `yaml:"path"`
+	Values []string `yaml:"values"`
+}
+
+var (
+	judgePromptPlaceholder = regexp.MustCompile(`\{\{\s*prompt:[^}]*\}\}`)
+	judgeSchemaPlaceholder = regexp.MustCompile(`\{\{\s*output_schema:[^}]*\}\}`)
+)
+
+// stagedReviewCommand derives the review command from the judge command by
+// swapping only its prompt and output schema.
+func stagedReviewCommand(judgeCommand string, staged StagedReview) (string, error) {
+	if len(judgePromptPlaceholder.FindAllString(judgeCommand, -1)) != 1 || len(judgeSchemaPlaceholder.FindAllString(judgeCommand, -1)) != 1 {
+		return "", errors.New("judge command must contain exactly one {{ prompt:<path> }} and one {{ output_schema:<path> }}")
+	}
+	command := judgePromptPlaceholder.ReplaceAllLiteralString(judgeCommand, "{{ prompt:"+staged.Prompt+" }}")
+	return judgeSchemaPlaceholder.ReplaceAllLiteralString(command, "{{ output_schema:"+staged.OutputSchema+" }}"), nil
 }
 
 // Overview configures the optional overview command that writes a readable
@@ -884,15 +915,31 @@ func applyJudgeInputLimit(opts *runner.Options, intent cliIntent, selected resol
 	if judge.InputLimit != nil {
 		opts.Judge.InputLimit = &runner.JudgeInputLimit{MaxChars: judge.InputLimit.MaxChars, MaxEstimatedTokens: judge.InputLimit.MaxEstimatedTokens}
 	}
-	if judge.StagedReview != nil {
-		staged := &runner.StagedReviewOptions{Command: resolveJudgePaths(judge.StagedReview.Command, selected.configDir)}
+	// Staging is off unless the profile enables it; enable it only after a
+	// real-model qualification (see docs/judge.md).
+	if judge.StagedReview != nil && judge.StagedReview.Enabled {
+		command, err := stagedReviewCommand(judge.Command, *judge.StagedReview)
+		if err != nil {
+			return
+		}
+		staged := &runner.StagedReviewOptions{
+			Command:                 resolveJudgePaths(command, selected.configDir),
+			MaxChunks:               judge.StagedReview.MaxChunks,
+			MaxItemsPerChunk:        judge.StagedReview.MaxItemsPerChunk,
+			MaxSharedContextPercent: judge.StagedReview.MaxSharedContextPercent,
+		}
 		for _, item := range judge.StagedReview.Items {
-			staged.Items = append(staged.Items, runner.StagedItemSpec{
-				Scanner:  item.Scanner,
-				Path:     item.Path,
-				GroupBy:  item.GroupBy,
-				Manifest: append([]string(nil), item.Manifest...),
-			})
+			spec := runner.StagedItemSpec{
+				Scanner:   item.Scanner,
+				Path:      item.Path,
+				GroupBy:   item.GroupBy,
+				Manifest:  append([]string(nil), item.Manifest...),
+				ShareKeys: append([]string(nil), item.ShareKeys...),
+			}
+			for _, rule := range item.FullWhen {
+				spec.FullWhen = append(spec.FullWhen, runner.StagedFieldMatch{Path: rule.Path, Values: append([]string(nil), rule.Values...)})
+			}
+			staged.Items = append(staged.Items, spec)
 		}
 		opts.Judge.StagedReview = staged
 	}
@@ -914,11 +961,17 @@ func validateJudgeStaging(name string, judge *Judge) error {
 	if !judge.EvidenceOnly || judge.InputLimit == nil {
 		return fmt.Errorf("Profile %s judge stagedReview requires evidenceOnly: true and an inputLimit", name)
 	}
-	if strings.TrimSpace(staged.Command) == "" {
-		return fmt.Errorf("Profile %s judge stagedReview must include a command", name)
+	if strings.TrimSpace(staged.Prompt) == "" || strings.TrimSpace(staged.OutputSchema) == "" {
+		return fmt.Errorf("Profile %s judge stagedReview must name its prompt and outputSchema", name)
 	}
-	if !strings.Contains(staged.Command, "{{ prompt:") {
-		return fmt.Errorf("Profile %s judge stagedReview command must render its prompt with {{ prompt:<path> }}", name)
+	if strings.ContainsAny(staged.Prompt+staged.OutputSchema, "{}") {
+		return fmt.Errorf("Profile %s judge stagedReview prompt and outputSchema must be paths", name)
+	}
+	if _, err := stagedReviewCommand(judge.Command, *staged); err != nil {
+		return fmt.Errorf("Profile %s judge stagedReview: %w", name, err)
+	}
+	if staged.MaxChunks < 0 || staged.MaxItemsPerChunk < 0 || staged.MaxSharedContextPercent < 0 || staged.MaxSharedContextPercent > 100 {
+		return fmt.Errorf("Profile %s judge stagedReview limits must be positive (maxSharedContextPercent at most 100)", name)
 	}
 	seen := map[string]bool{}
 	for _, item := range staged.Items {
@@ -930,7 +983,14 @@ func validateJudgeStaging(name string, judge *Judge) error {
 			return fmt.Errorf("Profile %s judge stagedReview declares %s %s twice", name, item.Scanner, item.Path)
 		}
 		seen[key] = true
-		for _, path := range append([]string{item.Path, item.GroupBy}, item.Manifest...) {
+		paths := append([]string{item.Path, item.GroupBy}, item.Manifest...)
+		for _, rule := range item.FullWhen {
+			if strings.TrimSpace(rule.Path) == "" || len(rule.Values) == 0 {
+				return fmt.Errorf("Profile %s judge stagedReview fullWhen rules need a path and values", name)
+			}
+			paths = append(paths, rule.Path)
+		}
+		for _, path := range paths {
 			if path != "" && (strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..")) {
 				return fmt.Errorf("Profile %s judge stagedReview path %q is not a dotted path", name, path)
 			}

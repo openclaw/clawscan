@@ -76,9 +76,11 @@ separate commands, but do not add ClawHub-specific flags to `cmd/clawscan`.
   a profile name. Judge-specific checks (inspection proofs) belong in the judge
   command; a failed judge command keeps its own error. A profile may declare
   its judge's `inputLimit`; the runner then never sends a larger prompt and,
-  with `stagedReview`, delivers every item in verified chunks or fails closed
-  with a typed `judge.errorCode`. Never trim, sample or summarize evidence to
-  fit. See `docs/judge.md`.
+  with an enabled `stagedReview`, delivers every item in verified chunks or
+  fails closed with a typed `judge.errorCode`. High-severity items reach the
+  verdict in full regardless of any model review. Keep staging disabled in
+  built-in profiles until a real-model qualification. Never trim, sample or
+  summarize evidence to fit. See `docs/judge.md`.
 - Judge placeholders and prompt interpolation must fail clearly when they
   reference a scanner that was not requested.
 - The optional overview step is advisory prose about a completed verdict. Its

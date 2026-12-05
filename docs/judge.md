@@ -150,62 +150,94 @@ judge:
   command: ...
   inputLimit:
     maxChars: 1000000          # Unicode characters
-    maxEstimatedTokens: 200000 # UTF-8 bytes / 3, deliberately conservative
+    maxEstimatedTokens: 200000 # ASCII bytes / 3 plus one per non-ASCII byte
   stagedReview:
-    command: ... {{ prompt:evidence-review.md }} ...
+    enabled: false             # enable only after a real-model qualification
+    prompt: evidence-review.md
+    outputSchema: evidence-review.schema.json
+    maxChunks: 8
+    maxItemsPerChunk: 400
+    maxSharedContextPercent: 25
     items:
       - scanner: skillspector
         path: issues            # dotted path to an array; "*" walks arrays
         groupBy: location.file  # keep related items in one chunk
         manifest: [id, severity, category, finding, location, occurrences]
+        fullWhen:               # deterministic floor, independent of review
+          - path: severity
+            values: [high, critical]
+        shareKeys: [pattern, explanation, remediation]
 ```
 
 ClawScan measures every rendered prompt. A prompt over `inputLimit` is never
-sent. Without `stagedReview` the judge fails closed with
-`judge.errorCode: input_too_large`; `judge.input` records the prompt size and
-the limit. A prompt that fits is sent unchanged, exactly as without a limit.
+sent. Unless staged review is enabled, the judge then fails closed with
+`judge.errorCode: input_too_large` and no model call; `judge.input` records the
+prompt size and the limit. A prompt that fits is sent unchanged.
 
-With `stagedReview` (which requires `evidenceOnly` and `inputLimit`), evidence
-that does not fit one prompt is delivered in stages and nothing is trimmed:
+The token estimate counts every non-ASCII byte as a token, which is a hard upper
+bound for byte-level BPE, and ASCII at three bytes per token. Ordinary code and
+JSON run near four; adversarial ASCII (random text, hex, punctuation) can run
+at 1.35 to 2, so a prompt can still exceed the model window. Codex 0.164 then
+returns `context_length_exceeded` and exits non-zero, which fails the judge.
+Codex compacts context mid-turn only after a follow-up tool call once the
+thread reaches 90% of the window (244,800 of `gpt-6.1-sol`'s 272,000 tokens);
+`codex exec` cannot disable that. The ClawHub judge command therefore checks
+the token usage Codex reports in `turn.completed` and fails closed (exit 75,
+output removed) at 244,800 tokens or more.
+
+### Staged review
+
+`stagedReview` runs only when `enabled: true`, and requires `evidenceOnly` and
+`inputLimit`. Enable it only after a real-model qualification: retained large
+reports, a benign large-skill control set, and a red-team set with planted
+exfiltration, reviewer-directed text, and reads and sends split across chunks,
+compared against single-prompt verdicts on reduced versions; plus
+context-overflow behavior and worst-case cost and time.
+
+The review command is the judge command with only its `{{ prompt:... }}` and
+`{{ output_schema:... }}` swapped for `prompt` and `outputSchema`, so it keeps
+the judge's exact confinement. When a prompt exceeds `inputLimit`:
 
 1. Every element of each declared item array becomes an item with a stable ref
    (`<scanner>:<path>#<index>`) and the SHA-256 of its compact JSON. The rest of
-   every scanner report — status, error, coverage gaps, limitations,
-   components, metadata — stays whole and is repeated in every stage.
-2. Items are packed, in report order and kept together by `groupBy`, into
-   review chunks that each fit `inputLimit`. A group larger than one chunk is
-   split across consecutive chunks that name it in `splitGroups`. The review
-   command renders one chunk through `{{ review_evidence }}` and must account
-   for every item in it exactly once, with an assessment of `expected`,
-   `concerning`, `malicious_indicator` or `uncertain`. A review that omits,
-   repeats or invents an item, or exits without usable JSON, is retried once
-   in a fresh workspace; a second failure, or a failed review command, fails
-   the judge with `staged_review_incomplete`.
-3. The verdict command then renders `{{ scanner_results }}` as a staged view
+   every scanner report (status, error, coverage gaps, limitations, components,
+   metadata) stays whole and is repeated in every review. If that shared
+   context is over `maxSharedContextPercent` of the limit, the judge fails with
+   `staged_evidence_too_large`.
+2. Items matching a `fullWhen` rule form a deterministic floor: they reach the
+   verdict in full whatever any review says. If the floor alone cannot fit one
+   verdict prompt, the judge fails with `staged_synthesis_too_large` before any
+   model call.
+3. Items are packed, in report order and kept together by `groupBy`, into review
+   chunks that each fit the limit and hold at most `maxItemsPerChunk` items. A
+   group larger than a chunk is split across consecutive chunks named in
+   `splitGroups`. More than `maxChunks` chunks, or an item that cannot fit a
+   chunk, fails with `staged_evidence_too_large` before any model call.
+4. Up to four reviews run at once. Each must account for every item in its
+   chunk exactly once, with an assessment of `expected`, `concerning`,
+   `malicious_indicator` or `uncertain`, and notes and concerns of at most 160
+   characters (at most 20 concerns of at most 20 refs each). A review that
+   omits, repeats or invents an item, exceeds those bounds, or exits without
+   usable JSON is retried once in a fresh workspace; every attempt's output is
+   kept. A second failure, or a failed review command, fails the judge with
+   `staged_review_incomplete`, cancels running reviews and starts no more.
+5. The verdict command renders `{{ scanner_results }}` as a staged view
    (`"delivery": "staged"`): every scanner report minus the item arrays; one row
    per item with its index, its review, and the declared `manifest` fields
-   copied verbatim; every cross-item concern; and, in `fullItems`, the
-   complete text of every item a review did not clear as `expected`
-   low-probability behavior. Flagged items are never reduced to rows: if they
-   do not all fit one verdict prompt, the judge fails with
-   `staged_synthesis_too_large` and no verdict.
+   copied verbatim; every cross-item concern; and, in `fullItems`, the complete
+   text of every floor item and every item a review did not clear. Cleared
+   items below the floor are present only as rows. Flagged items are never
+   reduced to rows: if they do not all fit one verdict prompt, the judge fails
+   with `staged_synthesis_too_large` and no verdict.
 
-A shared scanner context or single item that cannot fit one review prompt
-fails the judge with `staged_evidence_too_large` before any command starts.
-Every staged failure leaves `judge.status: failed` and no verdict.
-`judge.review` records the manifest (ref, SHA-256 and chunk of every item),
-its SHA-256, and each chunk's size, prompt hash, attempts, status and review
-output. `judge.attempts` still describes only the verdict command. The
-overview of a staged verdict renders the same staged view.
-
-A verdict command that fails after every item was reviewed fails the judge
-with `staged_verdict_failed`, keeping its own error and attempts.
-A review prompt that cannot be read or rendered fails the judge with
-`staged_setup_failed`. Full items whose long repeated strings were moved
-into the view's `strings` table are marked `sharedStrings: true`.
-
-Staged delivery runs one review command per chunk, up to four at a time,
-before the verdict command, all inside the judge's existing time budget.
+Other typed failures: a review prompt that cannot be read or rendered fails
+with `staged_setup_failed`, and a verdict command that fails after every item
+was reviewed fails with `staged_verdict_failed`. Every staged failure leaves
+`judge.status: failed` and no verdict. `judge.review` records the manifest
+(ref, SHA-256 and chunk of every item), its SHA-256, and each chunk's size,
+prompt hash, attempts with their outputs, status and review output.
+`judge.attempts` still describes only the verdict command. The overview of a
+staged verdict renders the same staged view.
 
 ## ClawHub judge
 
@@ -247,11 +279,11 @@ The Codex app-server refuses a turn whose text inputs add up to more than
 1,048,576 characters (`MAX_USER_INPUT_TEXT_CHARS`, codex-cli 0.164.0), and
 `gpt-6.1-sol` has a 272,000-token default context window, some of which the
 Codex instructions, reasoning and output need. The ClawHub profiles therefore
-declare `inputLimit` (1,000,000 characters, 200,000 estimated tokens) and a
-`stagedReview` whose command is the verdict command with only
-`clawhub/evidence-review.md` and `clawhub/evidence-review.schema.json`
-swapped in. SkillSpector `issues` and A.I.G SARIF `runs.*.results` are the
-declared items.
+declare `inputLimit` (1,000,000 characters, 200,000 estimated tokens), check
+Codex's reported token usage, and carry a `stagedReview` configuration that is
+**disabled**: until a real-model qualification enables it, evidence over the
+limit fails fast with `input_too_large`. Its floor is SkillSpector `high` and
+`critical` issues and A.I.G `error` results.
 
 ## ClawHub Decisions judge
 
