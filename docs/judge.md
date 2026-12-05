@@ -184,12 +184,11 @@ that does not fit one prompt is delivered in stages and nothing is trimmed:
 3. The verdict command then renders `{{ scanner_results }}` as a staged view
    (`"delivery": "staged"`): every scanner report minus the item arrays; one row
    per item with its index, its review, and the declared `manifest` fields
-   copied verbatim; every cross-item concern; and complete items in
-   `fullItems`. If every item that was not cleared as `expected` fits, all are
-   repeated in full. Otherwise only `malicious_indicator` and `uncertain`
-   items are, `fullItemsScope` says so, and `notRepeated` counts the flagged
-   items that remain rows. If even that does not fit, the judge fails with
-   `staged_synthesis_too_large`.
+   copied verbatim; every cross-item concern; and, in `fullItems`, the
+   complete text of every item a review did not clear as `expected`
+   low-probability behavior. Flagged items are never reduced to rows: if they
+   do not all fit one verdict prompt, the judge fails with
+   `staged_synthesis_too_large` and no verdict.
 
 A shared scanner context or single item that cannot fit one review prompt
 fails the judge with `staged_evidence_too_large` before any command starts.

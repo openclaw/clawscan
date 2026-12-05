@@ -171,9 +171,9 @@ func (fake *stagedFake) Run(_ string, args []string, cwd string, _ time.Duration
 	return CommandOutput{Stdout: `{"verdict":"suspicious","confidence":"medium","dimensions":{},"scan_findings_in_context":[]}`}, nil
 }
 
-// severityReviewer cannot clear every 97th item, flags high, critical and
-// unrated items as concerning, clears the rest, and raises one cross-item
-// concern per chunk.
+// severityReviewer cannot clear every 97th item, flags every other critical
+// item and unrated items as concerning, clears the rest, and raises one cross-item concern per
+// chunk.
 func severityReviewer(chunk stagedChunkEvidence) map[string]any {
 	items := []any{}
 	for _, item := range chunk.Items {
@@ -182,7 +182,7 @@ func severityReviewer(chunk stagedChunkEvidence) map[string]any {
 		}
 		_ = json.Unmarshal(item.Item, &fields)
 		assessment, probability := "expected", 0.1
-		if fields.Severity == "high" || fields.Severity == "critical" || fields.Severity == "" {
+		if fields.Severity == "critical" && itemIndexFromRef(item.Ref)%8 == 7 || fields.Severity == "" {
 			assessment, probability = "concerning", 0.6
 		}
 		if itemIndexFromRef(item.Ref)%97 == 0 && strings.HasPrefix(item.Ref, "skillspector:") {
@@ -345,11 +345,13 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 	if len(seenRows) != len(want) {
 		t.Fatalf("verdict manifest has %d rows, want %d", len(seenRows), len(want))
 	}
-	// 561 flagged items do not all fit in full, so the verdict repeats the
-	// uncertain ones and counts the concerning ones it lists but does not
-	// repeat.
-	if view.FullItemsScope != fullItemsRequired || view.NotRepeated != 561-6 {
-		t.Fatalf("full item scope = %q, not repeated = %d", view.FullItemsScope, view.NotRepeated)
+	// Every item the reviews did not clear is repeated in full: the critical
+	// and A.I.G items they flagged and the items they could not clear.
+	wantFull := map[string]bool{"aig:runs.0.results#0": true}
+	for index := 0; index < 1120; index++ {
+		if index%8 == 7 || index%97 == 0 {
+			wantFull[fmt.Sprintf("skillspector:issues#%d", index)] = true
+		}
 	}
 	flagged := map[string]bool{}
 	for _, item := range view.FullItems {
@@ -364,13 +366,8 @@ func TestStagedJudgeDeliversEveryItemOfAReportTheCodexAppServerWouldRefuse(t *te
 		}
 		flagged[item.Ref] = true
 	}
-	for index := 0; index < 1120; index += 97 {
-		if ref := fmt.Sprintf("skillspector:issues#%d", index); !flagged[ref] {
-			t.Fatalf("uncertain item %s is not repeated in full", ref)
-		}
-	}
-	if len(flagged) != 12 {
-		t.Fatalf("verdict repeats %d full items, want the 12 uncertain items", len(flagged))
+	if !reflect.DeepEqual(flagged, wantFull) {
+		t.Fatalf("verdict repeats %d full items, want every flagged item (%d)", len(flagged), len(wantFull))
 	}
 	if len(view.CrossItemConcerns) != len(fake.reviewPrompts) {
 		t.Fatalf("cross-item concerns = %d, want one per chunk", len(view.CrossItemConcerns))
@@ -688,27 +685,25 @@ func TestStagedJudgeFailsClosedWhenTheVerdictPromptCannotHoldTheFlaggedItems(t *
 	}
 }
 
-func TestStagedJudgeRepeatsEveryFlaggedItemWhenTheyFit(t *testing.T) {
+// Concerning items are never reduced to rows: when every flagged item does not
+// fit the verdict prompt in full, the judge fails closed instead.
+func TestStagedJudgeFailsClosedRatherThanDropConcerningItemText(t *testing.T) {
 	fake := &stagedFake{t: t, review: func(chunk stagedChunkEvidence) map[string]any {
 		review := severityReviewer(chunk)
 		for _, entry := range review["items"].([]any) {
 			item := entry.(map[string]any)
-			if item["assessment"] == "concerning" && itemIndexFromRef(item["ref"].(string))%10 != 3 {
-				item["assessment"], item["expected_for_purpose"], item["probability"] = "expected", true, 0.2
+			if index := itemIndexFromRef(item["ref"].(string)); index%4 == 2 || index%4 == 3 {
+				item["assessment"], item["expected_for_purpose"], item["probability"] = "concerning", false, 0.6
 			}
 		}
 		return review
 	}}
 	result, err := RunJudge(clawhubStagedOptions(t), largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
-	if err != nil || result.Status != "completed" {
-		t.Fatalf("result = %+v, err = %v", result, err)
+	if err != nil || result.Status != "failed" || result.ErrorCode != JudgeErrorStagedSynthesisTooLarge || result.Result != nil || len(fake.verdictPrompts) != 0 {
+		t.Fatalf("result = %+v, err = %v, verdicts = %d", result, err, len(fake.verdictPrompts))
 	}
-	var view stagedVerdictView
-	if err := json.Unmarshal([]byte(lastJSONBlock(t, fake.verdictPrompts[0])), &view); err != nil {
-		t.Fatal(err)
-	}
-	if view.FullItemsScope != fullItemsAll || view.NotRepeated != 0 || len(view.FullItems) < 12 || len(view.Strings) == 0 {
-		t.Fatalf("scope = %q, not repeated = %d, full = %d, strings = %d", view.FullItemsScope, view.NotRepeated, len(view.FullItems), len(view.Strings))
+	if !strings.Contains(result.Error, "every flagged item in full") || result.Review == nil || len(result.Review.Manifest) != 1121 {
+		t.Fatalf("error = %q", result.Error)
 	}
 }
 
@@ -787,7 +782,7 @@ func TestStagedOverviewReusesTheStagedEvidenceView(t *testing.T) {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	if strings.Join(keys, ",") != "crossItemConcerns,delivery,fullItems,fullItemsScope,itemReviews,manifest,notRepeated,scanners,strings" {
+	if strings.Join(keys, ",") != "crossItemConcerns,delivery,fullItems,itemReviews,manifest,scanners,strings" {
 		t.Fatalf("view keys = %v", keys)
 	}
 }

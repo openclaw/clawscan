@@ -611,24 +611,13 @@ func validateChunkReview(result any, refs []string) (stagedChunkReview, error) {
 	return review, nil
 }
 
-// needsFullItem reports whether the verdict prompt should repeat an item in
+// needsFullItem reports whether the verdict prompt must repeat an item in
 // full: every item a review did not clear as expected, low-probability
-// behavior.
+// behavior. There is no partial fallback: if these items do not all fit, the
+// judge fails closed with staged_synthesis_too_large.
 func needsFullItem(review stagedItemReview) bool {
 	return review.Assessment != "expected" || !review.ExpectedForPurpose || review.Probability >= 0.5
 }
-
-// requiresFullItem reports whether an item must be repeated in full for a
-// verdict to be possible at all: items a review found malicious or could not
-// clear. These decide between suspicious and malicious.
-func requiresFullItem(review stagedItemReview) bool {
-	return review.Assessment == "malicious_indicator" || review.Assessment == "uncertain"
-}
-
-const (
-	fullItemsAll      = "every item not cleared as expected"
-	fullItemsRequired = "only malicious_indicator and uncertain items"
-)
 
 type stagedConcernView struct {
 	Chunk   int      `json:"chunk"`
@@ -658,17 +647,13 @@ type stagedReviewTable struct {
 }
 
 type stagedVerdictView struct {
-	Delivery       string                        `json:"delivery"`
-	Manifest       stagedManifestView            `json:"manifest"`
-	Scanners       map[string]stagedScannerEntry `json:"scanners"`
-	ItemReviews    []stagedReviewTable           `json:"itemReviews"`
-	Strings        []string                      `json:"strings"`
-	FullItemsScope string                        `json:"fullItemsScope"`
-	// NotRepeated counts items that are listed in itemReviews and were
-	// reviewed in full, but whose full text did not fit the verdict prompt.
-	NotRepeated       int                 `json:"notRepeated"`
-	FullItems         []stagedChunkItem   `json:"fullItems"`
-	CrossItemConcerns []stagedConcernView `json:"crossItemConcerns"`
+	Delivery          string                        `json:"delivery"`
+	Manifest          stagedManifestView            `json:"manifest"`
+	Scanners          map[string]stagedScannerEntry `json:"scanners"`
+	ItemReviews       []stagedReviewTable           `json:"itemReviews"`
+	Strings           []string                      `json:"strings"`
+	FullItems         []stagedChunkItem             `json:"fullItems"`
+	CrossItemConcerns []stagedConcernView           `json:"crossItemConcerns"`
 }
 
 const (
@@ -710,12 +695,11 @@ func itemIndexFromRef(ref string) int {
 	return index
 }
 
-func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manifestSHA string, chunks int, reviews map[string]stagedItemReview, concerns []stagedConcernView, requiredOnly bool) (string, error) {
+func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manifestSHA string, chunks int, reviews map[string]stagedItemReview, concerns []stagedConcernView) (string, error) {
 	tables := []stagedReviewTable{}
 	tableIndex := map[string]int{}
 	groupIndex := map[string]map[string]int{}
 	var full []stagedItem
-	notRepeated := 0
 	for _, item := range evidence.items {
 		review, ok := reviews[item.ref]
 		if !ok {
@@ -774,11 +758,7 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 			row = append(row, cell)
 		}
 		table.Groups[groupPosition].Rows = append(table.Groups[groupPosition].Rows, row)
-		if requiredOnly && !requiresFullItem(review) {
-			if needsFullItem(review) {
-				notRepeated++
-			}
-		} else if needsFullItem(review) {
+		if needsFullItem(review) {
 			full = append(full, item)
 		}
 	}
@@ -789,13 +769,7 @@ func (evidence *stagedEvidence) renderVerdictView(specs []StagedItemSpec, manife
 	if concerns == nil {
 		concerns = []stagedConcernView{}
 	}
-	scope := fullItemsAll
-	if requiredOnly {
-		scope = fullItemsRequired
-	}
 	view := stagedVerdictView{
-		FullItemsScope:    scope,
-		NotRepeated:       notRepeated,
 		Delivery:          judgeDeliveryStaged,
 		Manifest:          stagedManifestView{SHA256: manifestSHA, Items: len(evidence.items), Chunks: chunks},
 		Scanners:          evidence.context,
@@ -1079,26 +1053,17 @@ func runStagedJudge(ctx context.Context, opts JudgeOptions, artifact Artifact, c
 		return stagedFailure(JudgeErrorStagedReviewIncomplete, fmt.Sprintf("staged reviews cover %d of %d items", len(reviews), len(evidence.items)), record, input, boolPointer(true)), nil
 	}
 	sort.SliceStable(concerns, func(left, right int) bool { return concerns[left].Chunk < concerns[right].Chunk })
-	// Repeat every item not cleared as expected when that fits. Otherwise
-	// repeat only the items that decide between suspicious and malicious;
-	// the rest stay listed, with their reviews, in itemReviews. If even
-	// that does not fit, fail closed.
-	var result *JudgeResult
-	var view string
-	for _, requiredOnly := range []bool{false, true} {
-		view, err = evidence.renderVerdictView(staged.Items, record.ManifestSHA256, len(chunks), reviews, concerns, requiredOnly)
-		if err != nil {
-			return stagedFailure(JudgeErrorStagedReviewIncomplete, err.Error(), record, input, boolPointer(true)), nil
-		}
-		result, err = runJudgeAttempts(ctx, opts, artifact, commands, deadline, env, sandboxMode, harnessInputs{scannerResults: &view, inputLimit: &limit})
-		var tooLarge *judgeInputTooLargeError
-		if !errors.As(err, &tooLarge) {
-			break
-		}
+	// The verdict must see every item not cleared as expected in full. If
+	// those items do not all fit one prompt, fail closed without a verdict.
+	view, err := evidence.renderVerdictView(staged.Items, record.ManifestSHA256, len(chunks), reviews, concerns)
+	if err != nil {
+		return stagedFailure(JudgeErrorStagedReviewIncomplete, err.Error(), record, input, boolPointer(true)), nil
+	}
+	result, err := runJudgeAttempts(ctx, opts, artifact, commands, deadline, env, sandboxMode, harnessInputs{scannerResults: &view, inputLimit: &limit})
+	var tooLarge *judgeInputTooLargeError
+	if errors.As(err, &tooLarge) {
 		input.Chars, input.EstimatedTokens = tooLarge.chars, tooLarge.tokens
-		if requiredOnly {
-			return stagedFailure(JudgeErrorStagedSynthesisTooLarge, redactEnvValues(err.Error(), env), record, input, boolPointer(false)), nil
-		}
+		return stagedFailure(JudgeErrorStagedSynthesisTooLarge, "staged verdict prompt cannot hold every flagged item in full: "+redactEnvValues(err.Error(), env), record, input, boolPointer(false)), nil
 	}
 	if result == nil {
 		return result, err
