@@ -970,8 +970,9 @@ func validateJudgeStaging(name string, judge *Judge) error {
 	if _, err := stagedReviewCommand(judge.Command, *staged); err != nil {
 		return fmt.Errorf("Profile %s judge stagedReview: %w", name, err)
 	}
-	if staged.MaxChunks < 0 || staged.MaxItemsPerChunk < 0 || staged.MaxSharedContextPercent < 0 || staged.MaxSharedContextPercent > 100 {
-		return fmt.Errorf("Profile %s judge stagedReview limits must be positive (maxSharedContextPercent at most 100)", name)
+	// These are ceilings in the runner too; a profile may only lower them.
+	if staged.MaxChunks < 0 || staged.MaxChunks > 8 || staged.MaxItemsPerChunk < 0 || staged.MaxItemsPerChunk > 400 || staged.MaxSharedContextPercent < 0 || staged.MaxSharedContextPercent > 25 {
+		return fmt.Errorf("Profile %s judge stagedReview limits must be at most maxChunks 8, maxItemsPerChunk 400 and maxSharedContextPercent 25", name)
 	}
 	seen := map[string]bool{}
 	for _, item := range staged.Items {

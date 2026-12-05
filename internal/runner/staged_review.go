@@ -149,34 +149,34 @@ type StagedReviewOptions struct {
 	// Items declares which arrays inside which scanner reports hold
 	// individually reviewable finding items.
 	Items []StagedItemSpec
-	// MaxChunks bounds review commands per run (default 8).
+	// MaxChunks bounds review commands per run (at most 8).
 	MaxChunks int
-	// MaxItemsPerChunk bounds items per review (default 400).
+	// MaxItemsPerChunk bounds items per review (at most 400).
 	MaxItemsPerChunk int
 	// MaxSharedContextPercent bounds the shared scanner context, which every
-	// review repeats, as a share of the input limit (default 25).
+	// review repeats, as a share of the input limit (at most 25).
 	MaxSharedContextPercent int
 }
 
-func (options StagedReviewOptions) maxChunks() int {
-	if options.MaxChunks > 0 {
-		return options.MaxChunks
+// The defaults are also hard ceilings: a profile may lower them, never raise
+// them, so a staged run makes at most 8 review calls (plus one retry each).
+func boundedOption(value int, ceiling int) int {
+	if value > 0 && value < ceiling {
+		return value
 	}
-	return defaultMaxStagedChunks
+	return ceiling
+}
+
+func (options StagedReviewOptions) maxChunks() int {
+	return boundedOption(options.MaxChunks, defaultMaxStagedChunks)
 }
 
 func (options StagedReviewOptions) maxItemsPerChunk() int {
-	if options.MaxItemsPerChunk > 0 {
-		return options.MaxItemsPerChunk
-	}
-	return defaultMaxStagedItemsPerChunk
+	return boundedOption(options.MaxItemsPerChunk, defaultMaxStagedItemsPerChunk)
 }
 
 func (options StagedReviewOptions) maxSharedContextPercent() int {
-	if options.MaxSharedContextPercent > 0 {
-		return options.MaxSharedContextPercent
-	}
-	return defaultMaxSharedContextPercent
+	return boundedOption(options.MaxSharedContextPercent, defaultMaxSharedContextPercent)
 }
 
 // StagedFieldMatch matches an item whose string value at Path equals one of

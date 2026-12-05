@@ -129,17 +129,26 @@ func TestStagedReviewCallsAreBounded(t *testing.T) {
 			t.Fatalf("result = %+v, err = %v, reviews = %d", result, err, len(fake.reviewPrompts))
 		}
 	})
+	t.Run("ceilings_cannot_be_raised", func(t *testing.T) {
+		options := StagedReviewOptions{MaxChunks: 100, MaxItemsPerChunk: 10_000, MaxSharedContextPercent: 90}
+		if options.maxChunks() != 8 || options.maxItemsPerChunk() != 400 || options.maxSharedContextPercent() != 25 {
+			t.Fatalf("ceilings = %d/%d/%d", options.maxChunks(), options.maxItemsPerChunk(), options.maxSharedContextPercent())
+		}
+		lowered := StagedReviewOptions{MaxChunks: 3, MaxItemsPerChunk: 50, MaxSharedContextPercent: 10}
+		if lowered.maxChunks() != 3 || lowered.maxItemsPerChunk() != 50 || lowered.maxSharedContextPercent() != 10 {
+			t.Fatal("a lower limit was not applied")
+		}
+	})
 	t.Run("items_per_chunk", func(t *testing.T) {
 		opts := clawhubStagedOptions(t)
-		opts.StagedReview.MaxItemsPerChunk = 100
-		opts.StagedReview.MaxChunks = 20
+		opts.StagedReview.MaxItemsPerChunk = 160
 		fake := &stagedFake{t: t, review: severityReviewer}
 		result, err := RunJudge(opts, largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
 		if err != nil || result.Status != "completed" {
 			t.Fatalf("result = %+v, err = %v", result, err)
 		}
 		for _, chunk := range result.Review.Chunks {
-			if chunk.Items > 100 {
+			if chunk.Items > 160 {
 				t.Fatalf("chunk %d has %d items", chunk.Index, chunk.Items)
 			}
 		}
@@ -190,9 +199,8 @@ func (fake *blockingReviewer) RunContext(ctx context.Context, _ string, args []s
 func TestFirstFailedChunkCancelsSiblingReviews(t *testing.T) {
 	fake := &blockingReviewer{t: t}
 	opts := clawhubStagedOptions(t)
-	// Twelve chunks, at most four running at once.
-	opts.StagedReview.MaxItemsPerChunk = 100
-	opts.StagedReview.MaxChunks = 20
+	// More chunks than the four that run at once.
+	opts.StagedReview.MaxItemsPerChunk = 160
 	started := time.Now()
 	result, err := RunJudge(opts, largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
 	if err != nil || result.Status != "failed" || result.ErrorCode != JudgeErrorStagedReviewIncomplete || !strings.Contains(result.Error, "chunk 1 of") {
@@ -213,7 +221,7 @@ func TestFirstFailedChunkCancelsSiblingReviews(t *testing.T) {
 			notStarted++
 		}
 	}
-	if len(result.Review.Chunks) != 12 || notStarted == 0 || fake.started >= 1+len(result.Review.Chunks) {
+	if len(result.Review.Chunks) <= maxConcurrentStagedReviews || notStarted == 0 || fake.started >= 1+len(result.Review.Chunks) {
 		t.Fatalf("chunks = %d, not started = %d, started calls = %d", len(result.Review.Chunks), notStarted, fake.started)
 	}
 }

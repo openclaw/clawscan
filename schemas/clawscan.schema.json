@@ -444,18 +444,20 @@
             "maxChunks": {
               "type": "integer",
               "minimum": 0,
-              "description": "Most review commands per run (default 8)."
+              "maximum": 8,
+              "description": "Most review commands per run (at most 8)."
             },
             "maxItemsPerChunk": {
               "type": "integer",
               "minimum": 0,
-              "description": "Most items per review (default 400)."
+              "maximum": 400,
+              "description": "Most items per review (at most 400)."
             },
             "maxSharedContextPercent": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 100,
-              "description": "Most of the input limit the shared scanner context may take (default 25)."
+              "maximum": 25,
+              "description": "Most of the input limit the shared scanner context may take (at most 25)."
             },
             "items": {
               "type": "array",

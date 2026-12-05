@@ -133,7 +133,8 @@ func TestStagedReviewConfigIsValidated(t *testing.T) {
 		{name: "staged_command_field", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        command: review\n", want: "field command not found"},
 		{name: "item_without_path", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        items:\n          - scanner: skillspector\n", want: "need a scanner and a path"},
 		{name: "floor_without_values", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        items:\n          - scanner: skillspector\n            path: issues\n            fullWhen:\n              - path: severity\n", want: "fullWhen rules need a path and values"},
-		{name: "context_share_over_100", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        maxSharedContextPercent: 150\n", want: "at most 100"},
+		{name: "context_share_over_ceiling", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        maxSharedContextPercent: 30\n", want: "maxSharedContextPercent 25"},
+		{name: "chunks_over_ceiling", judge: "      evidenceOnly: true\n      inputLimit: {maxChars: 10}\n" + staged + "        maxChunks: 9\n", want: "maxChunks 8"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()

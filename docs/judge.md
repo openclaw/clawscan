@@ -188,7 +188,9 @@ output removed) at 244,800 tokens or more.
 ### Staged review
 
 `stagedReview` runs only when `enabled: true`, and requires `evidenceOnly` and
-`inputLimit`. Enable it only after a real-model qualification: retained large
+`inputLimit`. `maxChunks` (8), `maxItemsPerChunk` (400) and
+`maxSharedContextPercent` (25) are ceilings that a profile may only lower.
+Enable it only after a real-model qualification: retained large
 reports, a benign large-skill control set, and a red-team set with planted
 exfiltration, reviewer-directed text, and reads and sends split across chunks,
 compared against single-prompt verdicts on reduced versions; plus
