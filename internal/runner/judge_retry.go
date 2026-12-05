@@ -38,11 +38,41 @@ func RunJudgeContext(ctx context.Context, opts JudgeOptions, artifact Artifact, 
 		deadline = callerDeadline
 	}
 	commands := &boundCommandRunner{ctx: ctx, runner: commandRunner}
+	result, err := runJudgeAttempts(ctx, opts, artifact, commands, deadline, env, sandboxMode, harnessInputs{inputLimit: opts.InputLimit})
+	var tooLarge *judgeInputTooLargeError
+	if !errors.As(err, &tooLarge) {
+		return result, err
+	}
+	// The single prompt was never sent: it exceeds the judge's declared
+	// input limit. Deliver the evidence in stages when configured, otherwise
+	// fail closed with a typed error instead of a truncated or refused prompt.
+	if opts.StagedReview != nil && opts.EvidenceOnly {
+		return runStagedJudge(ctx, opts, artifact, commands, deadline, env, sandboxMode, tooLarge)
+	}
+	return &JudgeResult{
+		Status:         "failed",
+		CommandStarted: boolPointer(false),
+		Error:          redactEnvValues(tooLarge.Error(), env),
+		ErrorCode:      JudgeErrorInputTooLarge,
+		Input: &JudgeInputRecord{
+			Delivery:              judgeDeliverySingle,
+			MaxChars:              tooLarge.limit.MaxChars,
+			MaxEstimatedTokens:    tooLarge.limit.MaxEstimatedTokens,
+			SingleChars:           tooLarge.chars,
+			SingleEstimatedTokens: tooLarge.tokens,
+		},
+	}, nil
+}
+
+// runJudgeAttempts runs the verdict command, retrying once when it exits
+// successfully without a JSON object. A prompt over the declared input limit
+// is returned as *judgeInputTooLargeError before any command starts.
+func runJudgeAttempts(ctx context.Context, opts JudgeOptions, artifact Artifact, commands *boundCommandRunner, deadline time.Time, env map[string]string, sandboxMode string, inputs harnessInputs) (*JudgeResult, error) {
 	attempts := []JudgeAttempt{}
 	var lastResult *JudgeResult
 	for {
 		startedAt := time.Now()
-		outcome, err := runJudgeAttempt(ctx, opts, artifact, commands, deadline, env, sandboxMode)
+		outcome, err := runHarnessAttemptInputs(ctx, judgeHarness, opts.Command, opts.Files, opts.EvidenceOnly, artifact, commands, deadline, env, sandboxMode, inputs)
 		if err != nil {
 			failed := &JudgeResult{Status: "failed", CommandStarted: boolPointer(false), Error: redactEnvValues(err.Error(), env)}
 			if lastResult != nil {

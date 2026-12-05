@@ -68,6 +68,74 @@ profiles:
         --ephemeral
         --json
         - < {{ prompt:evidence-judge.md }}
+      # The Codex app-server refuses a turn whose text exceeds 1,048,576
+      # Unicode characters (codex-cli 0.164.0 counts chars().count() of the
+      # prompt and refuses only above the limit). A prompt over it is never
+      # sent and fails with judge.errorCode input_too_large and no model
+      # call; every other prompt and the command above are unchanged.
+      inputLimit:
+        maxChars: 1048576
+      # Staged review of evidence over inputLimit. OFF: enable only after a
+      # real-model qualification (docs/judge.md). The review command is the
+      # judge command with only its prompt and output schema swapped; the
+      # staged review and verdict commands add usageGuard.
+      stagedReview:
+        enabled: false
+        prompt: evidence-review.md
+        outputSchema: evidence-review.schema.json
+        verdictNotes: evidence-judge-staged.md
+        # Every staged prompt must also fit gpt-6.1-sol's 272,000-token
+        # window with room for instructions, reasoning and output.
+        inputLimit:
+          maxChars: 1000000
+          maxEstimatedTokens: 200000
+        maxChunks: 8
+        maxItemsPerChunk: 400
+        maxSharedContextPercent: 25
+        # Codex 0.164 compacts context mid-turn only before a follow-up model
+        # request, once the thread reaches 90% of the window (244,800 tokens).
+        # Fail closed when Codex reports that much usage and the events show a
+        # follow-up (a tool item or more than one agent message).
+        usageGuard: >-
+          > {{ workspace }}/codex-events.jsonl;
+          codex_status=$?; cat {{ workspace }}/codex-events.jsonl;
+          [ "$codex_status" -eq 0 ] || exit "$codex_status";
+          awk 'BEGIN { total = -1; messages = 0; followup = 0 };
+          /"type":"item[.](started|completed)"/ {
+          if ($0 ~ /"item":[{]"id":"[^"]*","type":"agent_message"/) { if ($0 ~ /"type":"item[.]completed"/) messages++ }
+          else if ($0 !~ /"item":[{]"id":"[^"]*","type":"reasoning"/) followup = 1 };
+          /"type":"turn[.]completed"/ { total = 0;
+          if (match($0, /"input_tokens":[0-9]+/)) total += substr($0, RSTART + 15, RLENGTH - 15);
+          if (match($0, /"output_tokens":[0-9]+/)) total += substr($0, RSTART + 16, RLENGTH - 16) };
+          END { if (messages > 1) followup = 1; exit !(total >= 0 && (total < 244800 || !followup)) }'
+          {{ workspace }}/codex-events.jsonl
+          || { echo "ClawScan staged judge: Codex may have compacted the evidence (244,800 or more tokens with a follow-up request); failing closed" >&2;
+          rm -f {{ output }}; exit 1; }
+        items:
+          - scanner: skillspector
+            path: issues
+            groupBy: location.file
+            manifest: [id, severity, category, finding, location, occurrences]
+            # Deterministic floor: these reach the verdict in full whatever
+            # the chunk review says.
+            fullWhen:
+              - path: severity
+                values: [high, critical]
+            shareKeys: [pattern, explanation, remediation]
+          - scanner: aig
+            path: runs.*.results
+            groupBy: locations.0.physicalLocation.artifactLocation.uri
+            manifest: [ruleId, level, message.text, locations]
+            fullWhen:
+              - path: level
+                values: [error]
+          - scanner: aig-mcp
+            path: runs.*.results
+            groupBy: locations.0.physicalLocation.artifactLocation.uri
+            manifest: [ruleId, level, message.text, locations]
+            fullWhen:
+              - path: level
+                values: [error]
     overview: &evidence-overview
       evidenceOnly: true
       command: >-

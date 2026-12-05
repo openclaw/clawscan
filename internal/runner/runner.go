@@ -105,6 +105,14 @@ type JudgeOptions struct {
 	// holds no copy of the target and target files cannot be rendered into
 	// its prompt. See docs/judge.md.
 	EvidenceOnly bool
+	// InputLimit is the profile's declaration of the largest prompt its judge
+	// command accepts. A rendered prompt over it is never sent. Nil means the
+	// command enforces its own limits.
+	InputLimit *JudgeInputLimit
+	// StagedReview, when set, delivers evidence that exceeds InputLimit in
+	// bounded review chunks followed by one verdict prompt. See
+	// staged_review.go and docs/judge.md.
+	StagedReview *StagedReviewOptions
 }
 
 // OverviewOptions configures the optional overview command that runs after a
@@ -291,6 +299,17 @@ type JudgeResult struct {
 	Error            string         `json:"error"`
 	Result           interface{}    `json:"result"`
 	Attempts         []JudgeAttempt `json:"attempts,omitempty"`
+	// ErrorCode types a failure that ClawScan detected before or between judge
+	// commands, such as evidence that cannot be delivered within InputLimit.
+	ErrorCode string `json:"errorCode,omitempty"`
+	// Input records the size of the verdict prompt and how the evidence was
+	// delivered when the judge declares an input limit.
+	Input *JudgeInputRecord `json:"input,omitempty"`
+	// Review records every staged review chunk when evidence was staged.
+	Review *StagedReviewRecord `json:"review,omitempty"`
+	// stagedScannerResults is the staged evidence view the verdict prompt
+	// rendered for {{ scanner_results }}; the overview reuses it.
+	stagedScannerResults string
 }
 
 func ScannerIDs() []string {
@@ -1156,7 +1175,7 @@ func scannerResultContext(ctx context.Context, opts Options, scanner string, tar
 	return scannerRunner.RunScanner(scanner, target.resolvedPath, startedAt)
 }
 
-var promptPlaceholderPattern = regexp.MustCompile(`\{\{\s*(scanners\.([a-zA-Z0-9_-]+)|scanner_results|run_context|target\.files|judge\.result)\s*\}\}`)
+var promptPlaceholderPattern = regexp.MustCompile(`\{\{\s*(scanners\.([a-zA-Z0-9_-]+)|scanner_results|run_context|target\.files|judge\.result|review_evidence|staged_notes)\s*\}\}`)
 var judgePlaceholderPattern = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)(?::([^}]+))?\s*\}\}`)
 
 const maxTargetFileBytes = 64 * 1024
@@ -1209,6 +1228,23 @@ func runContextJSON(artifact Artifact) (string, error) {
 }
 
 func renderPromptTemplateContext(ctx context.Context, template string, artifact Artifact, evidenceOnly bool) (string, error) {
+	return renderPromptTemplateInputs(ctx, template, artifact, evidenceOnly, harnessInputs{})
+}
+
+// harnessInputs carries prompt values that a staged judge supplies in place of
+// the defaults: the staged evidence view for {{ scanner_results }} and one
+// review chunk for {{ review_evidence }}.
+type harnessInputs struct {
+	scannerResults *string
+	reviewEvidence *string
+	// stagedNotes renders {{ staged_notes }} in a staged verdict prompt; every
+	// other prompt renders it as nothing, so a template that only gains the
+	// placeholder renders byte-identical single prompts.
+	stagedNotes *string
+	inputLimit  *JudgeInputLimit
+}
+
+func renderPromptTemplateInputs(ctx context.Context, template string, artifact Artifact, evidenceOnly bool, inputs harnessInputs) (string, error) {
 	var renderErr error
 	var targetFiles string
 	targetFilesRendered := false
@@ -1243,7 +1279,28 @@ func renderPromptTemplateContext(ctx context.Context, template string, artifact 
 			}
 			return rendered
 		}
+		if parts[1] == "staged_notes" {
+			if inputs.stagedNotes == nil {
+				return ""
+			}
+			return *inputs.stagedNotes
+		}
+		if parts[1] == "review_evidence" {
+			if inputs.reviewEvidence == nil {
+				renderErr = errors.New("{{ review_evidence }} is only available to a staged review command")
+				return match
+			}
+			return *inputs.reviewEvidence
+		}
 		if parts[1] == "scanner_results" {
+			if inputs.scannerResults != nil {
+				return *inputs.scannerResults
+			}
+			if artifact.Judge != nil && artifact.Judge.stagedScannerResults != "" {
+				// The overview explains a staged verdict from the same
+				// bounded evidence view the verdict prompt used.
+				return artifact.Judge.stagedScannerResults
+			}
 			rendered, err := scannerResultsJSON(artifact)
 			if err != nil {
 				renderErr = err
@@ -1504,6 +1561,9 @@ func sha256Hex(value string) string {
 }
 
 type judgeCommandState struct {
+	inputs           harnessInputs
+	promptChars      int
+	promptTokens     int
 	evidenceOnly     bool
 	context          context.Context
 	workspace        string
@@ -1525,10 +1585,6 @@ type judgeShellSpec struct {
 	quote   func(string) string
 }
 
-func runJudgeAttempt(ctx context.Context, opts JudgeOptions, artifact Artifact, commandRunner CommandRunner, deadline time.Time, env map[string]string, sandboxMode string) (judgeAttemptOutcome, error) {
-	return runHarnessAttempt(ctx, judgeHarness, opts.Command, opts.Files, opts.EvidenceOnly, artifact, commandRunner, deadline, env, sandboxMode)
-}
-
 // harnessKind names a command-backed step (judge or overview) that shares the
 // workspace layout, placeholders, and JSON-object output contract.
 type harnessKind struct {
@@ -1542,6 +1598,10 @@ var (
 )
 
 func runHarnessAttempt(ctx context.Context, kind harnessKind, commandTemplate string, files map[string][]byte, evidenceOnly bool, artifact Artifact, commandRunner CommandRunner, deadline time.Time, env map[string]string, sandboxMode string) (judgeAttemptOutcome, error) {
+	return runHarnessAttemptInputs(ctx, kind, commandTemplate, files, evidenceOnly, artifact, commandRunner, deadline, env, sandboxMode, harnessInputs{})
+}
+
+func runHarnessAttemptInputs(ctx context.Context, kind harnessKind, commandTemplate string, files map[string][]byte, evidenceOnly bool, artifact Artifact, commandRunner CommandRunner, deadline time.Time, env map[string]string, sandboxMode string, inputs harnessInputs) (judgeAttemptOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return judgeAttemptOutcome{}, err
 	}
@@ -1554,6 +1614,7 @@ func runHarnessAttempt(ctx context.Context, kind harnessKind, commandTemplate st
 		return judgeAttemptOutcome{}, err
 	}
 	state := &judgeCommandState{
+		inputs:       inputs,
 		evidenceOnly: evidenceOnly,
 		context:      ctx,
 		workspace:    workspace,
@@ -1602,6 +1663,15 @@ func runHarnessAttempt(ctx context.Context, kind harnessKind, commandTemplate st
 		OutputSchemaSHA:  state.outputSchemaSHA,
 		Error:            "",
 		Result:           nil,
+	}
+	if inputs.inputLimit != nil && state.promptSource != "" {
+		result.Input = &JudgeInputRecord{
+			Delivery:           judgeDeliverySingle,
+			Chars:              state.promptChars,
+			EstimatedTokens:    state.promptTokens,
+			MaxChars:           inputs.inputLimit.MaxChars,
+			MaxEstimatedTokens: inputs.inputLimit.MaxEstimatedTokens,
+		}
 	}
 	outcome := judgeAttemptOutcome{result: result}
 	if runErr != nil {
@@ -1771,9 +1841,14 @@ func prepareJudgePrompt(source string, artifact Artifact, state *judgeCommandSta
 	if err != nil {
 		return "", err
 	}
-	prompt, err := renderJudgePromptSourceContext(workContext(state.context), source, string(promptTemplate), artifact, state.evidenceOnly)
+	prompt, err := renderJudgePromptSourceInputs(workContext(state.context), source, string(promptTemplate), artifact, state.evidenceOnly, state.inputs)
 	if err != nil {
 		return "", err
+	}
+	state.promptChars, state.promptTokens = measurePrompt(prompt)
+	if limit := state.inputs.inputLimit; limit != nil && !limit.fits(state.promptChars, state.promptTokens) {
+		// Never hand a judge a prompt it would truncate or reject.
+		return "", &judgeInputTooLargeError{chars: state.promptChars, tokens: state.promptTokens, limit: *limit}
 	}
 	path := filepath.Join(state.workspace, "prompt.md")
 	if err := os.WriteFile(path, []byte(prompt), 0o644); err != nil {
@@ -1791,6 +1866,10 @@ func prepareJudgePrompt(source string, artifact Artifact, state *judgeCommandSta
 const clawHubPromptSourceKey = "clawhub/prompt.md"
 
 func renderJudgePromptSourceContext(ctx context.Context, source string, template string, artifact Artifact, evidenceOnly bool) (string, error) {
+	return renderJudgePromptSourceInputs(ctx, source, template, artifact, evidenceOnly, harnessInputs{})
+}
+
+func renderJudgePromptSourceInputs(ctx context.Context, source string, template string, artifact Artifact, evidenceOnly bool, inputs harnessInputs) (string, error) {
 	if judgeSourceKey(source) == clawHubPromptSourceKey {
 		if evidenceOnly {
 			// The parity prompt tells the judge to read artifact/ files.
@@ -1798,7 +1877,7 @@ func renderJudgePromptSourceContext(ctx context.Context, source string, template
 		}
 		return RenderClawHubPrompt(template, artifact)
 	}
-	return renderPromptTemplateContext(ctx, template, artifact, evidenceOnly)
+	return renderPromptTemplateInputs(ctx, template, artifact, evidenceOnly, inputs)
 }
 
 func RenderClawHubPrompt(systemPromptSource string, artifact Artifact) (string, error) {

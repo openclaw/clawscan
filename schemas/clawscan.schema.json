@@ -402,6 +402,149 @@
         "evidenceOnly": {
           "type": "boolean",
           "description": "Give the profile's own judge command scanner evidence only: no artifact copy in its workspace and no {{ target.files }}. A --judge override keeps the full workspace."
+        },
+        "inputLimit": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Largest prompt the profile's own judge command accepts, in characters and estimated tokens (ASCII bytes / 3 plus one per non-ASCII byte). A larger prompt is never sent; the judge stages evidence (if enabled) or fails closed with judge.errorCode input_too_large.",
+          "properties": {
+            "maxChars": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Unicode characters per prompt; 0 disables this dimension."
+            },
+            "maxEstimatedTokens": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Estimated model tokens per prompt (UTF-8 bytes / 3); 0 disables this dimension."
+            }
+          }
+        },
+        "stagedReview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prompt",
+            "outputSchema"
+          ],
+          "description": "Staged review of evidence over inputLimit. Off unless enabled; enable only after a real-model qualification. Requires evidenceOnly and inputLimit. The review command is the judge command with only its prompt and output schema swapped.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Run staged review. Default false."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "Review prompt path; it renders {{ review_evidence }}."
+            },
+            "outputSchema": {
+              "type": "string",
+              "description": "Review output schema path."
+            },
+            "maxChunks": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8,
+              "description": "Most review commands per run (at most 8)."
+            },
+            "maxItemsPerChunk": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 400,
+              "description": "Most items per review (at most 400)."
+            },
+            "maxSharedContextPercent": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 25,
+              "description": "Most of the input limit the shared scanner context may take (at most 25)."
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "scanner",
+                  "path"
+                ],
+                "properties": {
+                  "scanner": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Dotted path from the scanner report root to an array of finding items; * walks every element of an intermediate array."
+                  },
+                  "groupBy": {
+                    "type": "string",
+                    "description": "Dotted path inside an item whose string value keeps related items in one chunk."
+                  },
+                  "manifest": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Dotted paths inside an item copied verbatim into its verdict row."
+                  },
+                  "fullWhen": {
+                    "type": "array",
+                    "description": "Deterministic floor: matching items reach the verdict in full whatever the review says.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "path",
+                        "values"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "values": {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "shareKeys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Object keys whose long repeated strings may be written once in the verdict view's strings table. Code excerpts should not be listed."
+                  }
+                }
+              }
+            },
+            "verdictNotes": {
+              "type": "string",
+              "description": "Prompt file rendered into {{ staged_notes }} of the staged verdict prompt only."
+            },
+            "inputLimit": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Bounds every staged prompt; defaults to the judge's inputLimit.",
+              "properties": {
+                "maxChars": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxEstimatedTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "usageGuard": {
+              "type": "string",
+              "description": "Shell text appended to the staged review and staged verdict commands only."
+            }
+          }
         }
       }
     },

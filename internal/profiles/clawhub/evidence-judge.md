@@ -9,7 +9,7 @@ How to read the evidence:
 - Missing, failed, partial, or incomplete scanner coverage (for example an `analysis_completeness` gap, a non-`complete` `scanNote`, failed invocations, or a scanner absent from the results) is uncertainty. It is never evidence of safety. Do not return benign with high confidence when coverage that matters is missing; lower the confidence and name the gap in the relevant dimension.
 - Zero findings from a complete scan is evidence for benign, not proof. Zero findings from an incomplete or failed scan is not.
 - Do not invent findings, behaviors, or file contents that the scanner results do not report.
-
+{{ staged_notes }}
 Verdict policy:
 - malicious: the scanner evidence shows intentional harmful or deceptive behavior, such as data or credential exfiltration, tool poisoning or prompt injection against the user's agent, backdoors, remote code execution, covert persistence, destructive actions, or deliberate misdirection. The bar is high.
 - suspicious: the user-facing Review bucket, not an accusation. Use it for real security weaknesses or undeclared risky behavior without clear malicious intent, or when material coverage is missing for behavior the evidence shows is high-impact.

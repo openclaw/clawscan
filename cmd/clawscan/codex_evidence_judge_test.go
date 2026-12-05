@@ -38,6 +38,8 @@ case "$schema" in
   *overview*) printf '%s\n' '{"summary":"s","dimensions":{"purpose_capability":"a","instruction_scope":"b","install_mechanism":"c","environment_proportionality":"d","persistence_privilege":"e"},"scan_findings_in_context":[],"user_guidance":"g"}' > "$out" ;;
   *) printf '%s\n' '{"verdict":"suspicious","confidence":"medium","dimensions":{"purpose_capability":{"status":"ok","confidence":0.8},"instruction_scope":{"status":"note","confidence":0.6},"install_mechanism":{"status":"ok","confidence":0.8},"environment_proportionality":{"status":"ok","confidence":0.8},"persistence_privilege":{"status":"ok","confidence":0.8}},"scan_findings_in_context":[]}' > "$out" ;;
 esac
+# Like codex exec --json, report the thread's token usage when the turn ends.
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":100}}'
 `
 
 // Evidence and artifact sentinels. Artifact text must never reach Codex;
