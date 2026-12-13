@@ -106,8 +106,17 @@ scripts/validate-security-signals-submissions.sh leaderboard/submissions/<run-id
   artifacts, issues, or pull requests.
 - Prefer small, reviewable changes with fixture-backed tests for scanner
   behavior.
-- For non-trivial changes, run `python3 "$HOME/.agents/skills/autoreview/scripts/autoreview" --max-priority P3`
-  before handoff.
+
+## Independent review
+
+Non-trivial changes need a P0–P3 review before handoff. Reuse a completed
+ClawSweeper review only if it covers the entire final diff through P3.
+Otherwise, including for unpushed changes, use the [local setup](.agents/skills/autoreview/SKILL.md)
+without waiting for a hosted review. Keep the repository’s Sol/high/Standard defaults and explicit override precedence.
+
+```bash
+python3 "$HOME/.agents/skills/autoreview/scripts/autoreview" --max-priority P3
+```
 
 ## Security Reports
 
