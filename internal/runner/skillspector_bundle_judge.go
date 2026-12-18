@@ -127,7 +127,7 @@ func deriveClawHubCompleteBundleEvidence(raw json.RawMessage, record map[string]
 		root := entry["rootPath"].(string)
 		components := clawHubBundleComponentPaths(child)
 		observeRisk(child)
-		version := firstNonEmpty(readMapString(child, "scanner_version", "scannerVersion", "version"), readNestedMapString(child, []string{"metadata"}, "skillspector_version", "skillspectorVersion", "version"))
+		version := firstNonEmpty(readMapString(child, "scanner_version", "scannerVersion", "version"), readMapString(asStringMap(child["metadata"]), "skillspector_version", "skillspectorVersion", "version"))
 		if version != "" {
 			versions[version] = true
 		}
@@ -213,88 +213,52 @@ func clawHubBundleChildGateFindings(root string, child map[string]any, originalF
 
 // Private views never replace Raw or apply presentation caps. Each attested
 // child retains its scalar dispositions, which a single aggregate cannot hold.
-func clawHubCompleteBundleGateViews(raw json.RawMessage) []json.RawMessage {
+func skillSpectorCompleteBundleGateViews(raw json.RawMessage) []json.RawMessage {
+	if !skillSpectorUsableBundledComplete(raw) {
+		return nil
+	}
+	// These are native evidence views, not ClawHub's presentation or risk
+	// heuristics. Keep exact JSON numbers and every original finding alias.
 	var record map[string]any
-	if json.Unmarshal(raw, &record) != nil {
-		return nil
-	}
-	analysis, complete := deriveClawHubCompleteBundleEvidence(raw, record, 0)
-	if !complete {
-		return nil
-	}
-	// Parse the gate projection independently so arbitrary native numeric fields
-	// retain their exact JSON value instead of passing through float64.
-	var nativeRecord map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	if decoder.Decode(&nativeRecord) != nil {
+	if decoder.Decode(&record) != nil {
 		return nil
 	}
-	record = nativeRecord
-	findings := []any{}
-	childViews := []json.RawMessage{}
+	views := []json.RawMessage{}
 	for _, value := range record["bundled_reports"].([]any) {
 		entry := asStringMap(value)
 		child := asStringMap(entry["report"])
-		// Preserve native child aliases and scalar fields before adding rooted
-		// finding projections. Neither view may hide a match in the other.
-		nativeView, err := json.Marshal(child)
+		native, err := json.Marshal(child)
 		if err != nil {
 			return nil
 		}
-		childViews = append(childViews, nativeView)
+		views = append(views, native)
 		root := entry["rootPath"].(string)
-		// Native aliases may contain findings distinct from canonical issues.
-		// Retain their rooted forms before making compatibility projections.
-		rootedNative := make(map[string]any, len(child))
+		rooted := make(map[string]any, len(child))
 		for key, value := range child {
-			rootedNative[key] = value
+			rooted[key] = value
 		}
 		for _, key := range []string{"filtered_findings", "filteredFindings", "findings", "issues", "vulnerabilities"} {
-			if original, ok := child[key].([]any); ok {
-				rootedNative[key] = clawHubBundleChildGateFindings(root, child, original)
+			if findings, ok := child[key].([]any); ok {
+				rooted[key] = clawHubBundleChildGateFindings(root, child, findings)
 			}
 		}
-		rootedNativeView, err := json.Marshal(rootedNative)
+		encoded, err := json.Marshal(rooted)
 		if err != nil {
 			return nil
 		}
-		childViews = append(childViews, rootedNativeView)
-		originalIssues, _ := child["issues"].([]any)
-		childFindings := clawHubBundleChildGateFindings(root, child, originalIssues)
-		findings = append(findings, childFindings...)
-		childView := make(map[string]any, len(child))
-		for key, value := range child {
-			childView[key] = value
-		}
-		for _, key := range []string{"filtered_findings", "findings", "issues"} {
-			childView[key] = childFindings
-		}
-		view, err := json.Marshal(childView)
-		if err != nil {
-			return nil
-		}
-		childViews = append(childViews, view)
+		views = append(views, encoded)
 	}
-	record["status"] = analysis.Status
-	record["issue_count"] = analysis.IssueCount
-	for _, key := range []string{"filtered_findings", "findings", "issues"} {
-		record[key] = findings
-	}
-	record["risk_assessment"] = map[string]any{"score": analysis.Score, "severity": analysis.Severity, "recommendation": analysis.Recommendation}
-	view, err := json.Marshal(record)
-	if err != nil {
-		return nil
-	}
-	return append([]json.RawMessage{view}, childViews...)
+	return views
 }
 
-func evaluateClawHubCompleteBundleGateRules(artifact *Artifact, scanner string, raw json.RawMessage, rules []JSONGateRule) {
+func evaluateSkillSpectorCompleteBundleGateRules(artifact *Artifact, scanner string, raw json.RawMessage, rules []JSONGateRule) {
 	// Keep every existing raw-evidence match, then let child-derived evidence
 	// trigger remaining rules. Each configured rule is recorded at most once.
 	start := len(artifact.GateRules)
 	evaluateJSONGateRules(artifact, scanner, raw, rules)
-	views := clawHubCompleteBundleGateViews(raw)
+	views := skillSpectorCompleteBundleGateViews(raw)
 	matched := map[string]bool{}
 	for _, fired := range artifact.GateRules[start:] {
 		matched[fired.Rule] = true

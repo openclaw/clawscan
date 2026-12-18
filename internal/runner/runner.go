@@ -2697,8 +2697,8 @@ func evaluateGate(artifact *Artifact, opts Options) {
 		}
 		policy := opts.GateRules[scanner]
 		if len(policy.JSONRules) > 0 {
-			if isClawHubParityProfile(artifact.Profile) && scanner == "skillspector" {
-				evaluateClawHubCompleteBundleGateRules(artifact, scanner, result.Raw, policy.JSONRules)
+			if scanner == "skillspector" {
+				evaluateSkillSpectorCompleteBundleGateRules(artifact, scanner, result.Raw, policy.JSONRules)
 			} else {
 				evaluateJSONGateRules(artifact, scanner, result.Raw, policy.JSONRules)
 			}

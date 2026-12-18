@@ -24,13 +24,6 @@ func TestClawHubCompleteBundleReaderRootsEverySupportedNativeAlias(t *testing.T)
 				})
 			}
 			assertReaderRegressionGate(t, raw, alias+"[].id", "EVERY-NATIVE-ALIAS")
-			canonical := "skills/council-network/SKILL.md"
-			if alias == "issues" {
-				canonical = "skills/council-network/fixture-001.md"
-			}
-			for _, compatibility := range []string{"filtered_findings", "findings", "issues"} {
-				assertReaderRegressionGate(t, raw, compatibility+"[].file", canonical)
-			}
 		})
 	}
 }

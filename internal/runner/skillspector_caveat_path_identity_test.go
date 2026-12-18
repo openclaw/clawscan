@@ -48,7 +48,7 @@ func TestClawHubInspectionCaveatsPreserveEveryPathIdentity(t *testing.T) {
 					t.Fatal(err)
 				}
 				before := bytes.Clone(raw)
-				result := validateSkillSpectorReportForProfile(ScannerResult{Status: "completed", Raw: raw}, "clawhub")
+				result := validateSkillSpectorReportEvidence(ScannerResult{Status: "completed", Raw: raw}, true)
 				if result.Status != "completed" || !bytes.Equal(result.Raw, raw) {
 					t.Fatalf("whitespace paths must be admitted with exact original evidence: %+v", result)
 				}

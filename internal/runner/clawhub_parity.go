@@ -219,8 +219,8 @@ func normalizeClawHubSkillSpectorIssue(value any, index int) *clawHubSkillSpecto
 		Finding:          truncateClawHubText(readMapString(record, "finding", "match", "evidence"), maxClawHubSkillSpectorTextChars),
 		CodeSnippet:      truncateClawHubText(readMapString(record, "code_snippet", "codeSnippet", "snippet"), maxClawHubSkillSpectorTextChars),
 		Tags:             clawHubSkillSpectorTags(record["tags"]),
-		ReviewOutcome:    truncateClawHubText(firstNonEmpty(readMapString(record, "reviewOutcome"), readNestedMapString(record, []string{"evidence"}, "llm_review_outcome")), maxClawHubSkillSpectorShortTextChars),
-		ReviewConfidence: normalizeClawHubConfidence(firstMapNumber(readMapNumber(record, "reviewConfidence"), readNestedMapNumber(record, []string{"evidence"}, "llm_review_confidence"))),
+		ReviewOutcome:    truncateClawHubText(firstNonEmpty(readMapString(record, "reviewOutcome"), readMapString(asStringMap(record["evidence"]), "llm_review_outcome")), maxClawHubSkillSpectorShortTextChars),
+		ReviewConfidence: normalizeClawHubConfidence(firstMapNumber(readMapNumber(record, "reviewConfidence"), readMapNumber(asStringMap(record["evidence"]), "llm_review_confidence"))),
 	}
 }
 

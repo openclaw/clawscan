@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func readerRegressionBundle(t *testing.T, mutate func(map[string]any, map[string]any)) json.RawMessage {
@@ -21,7 +20,7 @@ func readerRegressionBundle(t *testing.T, mutate func(map[string]any, map[string
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := validateSkillSpectorReportForProfile(ScannerResult{Status: "completed", Raw: raw}, "clawhub")
+	result := validateSkillSpectorReportEvidence(ScannerResult{Status: "completed", Raw: raw}, true)
 	if result.Status != "completed" || !bytes.Equal(result.Raw, raw) {
 		t.Fatalf("regression fixture must retain valid complete child evidence: %+v", result)
 	}
@@ -36,7 +35,7 @@ func assertReaderRegressionGate(t *testing.T, raw json.RawMessage, path string, 
 	}
 	before := bytes.Clone(raw)
 	artifact := &Artifact{}
-	evaluateClawHubCompleteBundleGateRules(artifact, "skillspector", raw, []JSONGateRule{{ID: "native-child-evidence", Paths: []string{path}, Equals: equals, Action: "block"}})
+	evaluateSkillSpectorCompleteBundleGateRules(artifact, "skillspector", raw, []JSONGateRule{{ID: "native-child-evidence", Paths: []string{path}, Equals: equals, Action: "block"}})
 	if len(artifact.GateRules) != 1 || artifact.GateRules[0].Action != "block" {
 		t.Errorf("native child gate %q = %s did not block: %+v", path, equals, artifact.GateRules)
 	}
@@ -80,7 +79,7 @@ func TestClawHubCompleteBundleReaderPreservesRelativePaths(t *testing.T) {
 			if err != nil || len(analysis.Issues) != 1 || analysis.Issues[0].File != test.expected {
 				t.Errorf("child finding points at the wrong original: %+v err=%v", analysis.Issues, err)
 			}
-			assertReaderRegressionGate(t, raw, "filtered_findings[].file", test.expected)
+			assertReaderRegressionGate(t, raw, "issues[].file", test.expected)
 		})
 	}
 }
@@ -93,27 +92,45 @@ func TestClawHubCompleteBundleReaderGateKeepsNativeFindingFields(t *testing.T) {
 		tags[index] = "ordinary"
 	}
 	tags[len(tags)-1] = longTag
-	raw := readerRegressionBundle(t, func(_ map[string]any, child map[string]any) {
-		issue := child["issues"].([]any)[0].(map[string]any)
-		issue["id"], issue["severity"], issue["description"], issue["tags"] = "NATIVE-ID", "HIGH", longText, tags
-		issue["evidence"] = map[string]any{"vendor_detail": "keep-native-evidence"}
-		issue["vendor_counter"] = json.Number("9007199254740993")
-	})
-	for _, findingPath := range []string{"issues[]", "findings[]", "filtered_findings[]"} {
+	for _, alias := range []string{"issues", "findings", "filtered_findings", "filteredFindings", "vulnerabilities"} {
+		raw := readerRegressionBundle(t, func(_ map[string]any, child map[string]any) {
+			issue := child["issues"].([]any)[0].(map[string]any)
+			issue["id"], issue["severity"], issue["description"], issue["tags"] = "NATIVE-ID", "HIGH", longText, tags
+			issue["evidence"] = map[string]any{"vendor_detail": "keep-native-evidence"}
+			issue["vendor_counter"] = json.Number("9007199254740993")
+			child[alias] = []any{issue}
+		})
 		for _, test := range []struct {
 			field string
 			value any
 		}{
-			{"id", "NATIVE-ID"},
-			{"severity", "HIGH"},
-			{"description", longText},
-			{"tags[]", longTag},
-			{"evidence.vendor_detail", "keep-native-evidence"},
+			{"id", "NATIVE-ID"}, {"severity", "HIGH"}, {"description", longText},
+			{"tags[]", longTag}, {"evidence.vendor_detail", "keep-native-evidence"},
 			{"vendor_counter", json.Number("9007199254740993")},
 		} {
-			t.Run(findingPath+"."+test.field, func(t *testing.T) {
-				assertReaderRegressionGate(t, raw, findingPath+"."+test.field, test.value)
+			t.Run(alias+"."+test.field, func(t *testing.T) {
+				assertReaderRegressionGate(t, raw, alias+"[]."+test.field, test.value)
 			})
+		}
+	}
+}
+
+func TestSkillSpectorBundleGateDoesNotSynthesizeRiskOrAliases(t *testing.T) {
+	raw := readerRegressionBundle(t, func(_ map[string]any, child map[string]any) {
+		delete(child, "status")
+		child["risk_assessment"] = map[string]any{"score": float64(95), "severity": "CRITICAL", "recommendation": "UNSAFE"}
+		child["issues"].([]any)[0].(map[string]any)["id"] = "NATIVE-ONLY"
+	})
+	assertReaderRegressionGate(t, raw, "risk_assessment.recommendation", "UNSAFE")
+	assertReaderRegressionGate(t, raw, "bundled_reports[].report.risk_assessment.recommendation", "UNSAFE")
+	for _, rule := range []JSONGateRule{
+		{ID: "no-invented-risk", Paths: []string{"status"}, Equals: json.RawMessage(`"malicious"`), Action: "block"},
+		{ID: "no-invented-alias", Paths: []string{"findings[].id"}, Equals: json.RawMessage(`"NATIVE-ONLY"`), Action: "block"},
+	} {
+		artifact := &Artifact{}
+		evaluateSkillSpectorCompleteBundleGateRules(artifact, "skillspector", raw, []JSONGateRule{rule})
+		if len(artifact.GateRules) != 0 {
+			t.Fatalf("synthesized a policy value: %+v", artifact.GateRules)
 		}
 	}
 }
@@ -147,7 +164,7 @@ func TestClawHubCompleteBundleReaderGateRetainsFindingAfterPresentationCap(t *te
 		accounting := child["analysis_completeness"].(map[string]any)
 		accounting["findings_before_filtering"], accounting["findings_after_filtering"] = len(findings), len(findings)
 	})
-	for _, path := range []string{"issues[].id", "findings[].id", "filtered_findings[].id"} {
+	for _, path := range []string{"issues[].id"} {
 		assertReaderRegressionGate(t, raw, path, "NATIVE-AFTER-CAP")
 	}
 }
@@ -193,7 +210,7 @@ func TestClawHubCompleteBundleReaderInventoriedLeadingRootPath(t *testing.T) {
 			if err != nil || len(analysis.Issues) != 1 || analysis.Issues[0].File != truncateClawHubText(test.expected, maxClawHubSkillSpectorShortTextChars) {
 				t.Errorf("attested component did not disambiguate the original path: %+v err=%v", analysis, err)
 			}
-			for _, field := range []string{"issues[].file", "findings[].file", "filtered_findings[].file"} {
+			for _, field := range []string{"issues[].file"} {
 				assertReaderRegressionGate(t, raw, field, test.expected)
 			}
 		})
@@ -211,7 +228,7 @@ func TestClawHubCompleteBundleReaderNativeGateMatchesRemainDeduplicated(t *testi
 		{ID: "native-high", Paths: []string{"issues[].severity"}, Equals: json.RawMessage(`"HIGH"`), Action: "block"},
 	}
 	artifact := &Artifact{}
-	evaluateClawHubCompleteBundleGateRules(artifact, "skillspector", raw, rules)
+	evaluateSkillSpectorCompleteBundleGateRules(artifact, "skillspector", raw, rules)
 	if len(artifact.GateRules) != 2 || artifact.GateRules[0].Rule != "native-disposition" || artifact.GateRules[1].Rule != "native-high" {
 		t.Fatalf("raw/aggregate/child gate results lost or duplicated: %+v", artifact.GateRules)
 	}
@@ -241,8 +258,8 @@ func TestClawHubCompleteBundleReaderRootsDistinctNativeFindingAliases(t *testing
 				assertReaderRegressionGate(t, raw, alias+"[]."+field, "skills/council-network/fixture-001.md")
 			}
 			assertReaderRegressionGate(t, raw, alias+"[].id", "DISTINCT-NATIVE-ALIAS")
-			// Canonical issues continue to match through their compatibility aliases.
-			assertReaderRegressionGate(t, raw, alias+"[].file", "skills/council-network/SKILL.md")
+			// Distinct native aliases never replace the canonical issue inventory.
+			assertReaderRegressionGate(t, raw, "issues[].file", "skills/council-network/SKILL.md")
 		})
 	}
 }
@@ -276,10 +293,16 @@ func TestClawHubCompleteBundleReaderNativeDispositionBlocksRun(t *testing.T) {
 			if err := os.WriteFile(path, raw, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			command := judgeRetryCommand(func(workspace string, _ time.Duration) (CommandOutput, error) {
-				return judgeRetryOutput(t, map[string]any{"verdict": "benign", "artifact_inspection": partialJudgeReceipt(t, workspace)}), nil
-			})
-			artifact, err := Run(Options{Profile: "clawhub", Target: target, Scanners: []string{"skillspector"}, ScannerResultPaths: map[string]string{"skillspector": path}, Judge: &JudgeOptions{Command: "judge"}, GateRules: map[string]ScannerGatePolicy{"skillspector": {JSONRules: []JSONGateRule{{ID: "native-do-not-install", Paths: []string{"risk_assessment.recommendation"}, Equals: json.RawMessage(`"DO_NOT_INSTALL"`), Action: "block"}}}}}, RunContext{Env: map[string]string{}, CommandRunner: command})
+			command := &recordingCommandRunner{stdout: `{"verdict":"benign"}`, runHook: func(_ string, _ []string, cwd string) error {
+				if _, err := os.Stat(filepath.Join(cwd, "artifact")); !os.IsNotExist(err) {
+					t.Fatalf("evidence-only judge received artifact: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(cwd, "artifact-inspection.json")); !os.IsNotExist(err) {
+					t.Fatalf("runner created an inspection challenge: %v", err)
+				}
+				return nil
+			}}
+			artifact, err := Run(Options{Profile: "custom-bundle-reader", Target: target, Scanners: []string{"skillspector"}, ScannerResultPaths: map[string]string{"skillspector": path}, Judge: &JudgeOptions{Command: "judge", EvidenceOnly: true}, GateRules: map[string]ScannerGatePolicy{"skillspector": {JSONRules: []JSONGateRule{{ID: "native-do-not-install", Paths: []string{"risk_assessment.recommendation"}, Equals: json.RawMessage(`"DO_NOT_INSTALL"`), Action: "block"}}}}}, RunContext{Env: map[string]string{}, CommandRunner: command})
 			if err != nil || !artifact.Complete || artifact.Gate != "block" || len(artifact.GateRules) != 1 || !bytes.Equal(artifact.Scanners["skillspector"].Raw, raw) {
 				t.Fatalf("native child disposition bypassed the real Run gate: gate=%s rules=%+v err=%v", artifact.Gate, artifact.GateRules, err)
 			}

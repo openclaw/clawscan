@@ -37,9 +37,9 @@ func TestSkillSpectorUpstreamCompleteWithCaveatsPreservesRawEvidence(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := validateSkillSpectorReportForProfile(ScannerResult{
+		result := validateSkillSpectorReportEvidence(ScannerResult{
 			Status: "completed", ExitCode: intPointer(exitCode), Raw: raw,
-		}, "clawhub")
+		}, true)
 		if result.Status != "completed" || result.ReportPolicy != "" || !bytes.Equal(result.Raw, raw) {
 			t.Fatalf("complete_with_caveats must retain its raw evidence: %#v", result)
 		}
@@ -99,9 +99,9 @@ func TestSkillSpectorUpstreamCaveatAdoptionKeepsOrdinaryJudgeGapsPath(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := validateSkillSpectorReportForProfile(ScannerResult{
+	result := validateSkillSpectorReportEvidence(ScannerResult{
 		Status: "completed", ExitCode: intPointer(0), Raw: raw,
-	}, "clawhub")
+	}, true)
 	if result.Status != "partial" || result.ReportPolicy != "judge-gaps" || !bytes.Equal(result.Raw, raw) {
 		t.Fatalf("ordinary partial evidence must retain independent gap review: %#v", result)
 	}
