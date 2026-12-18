@@ -49,8 +49,11 @@ separate commands, but do not add ClawHub-specific flags to `cmd/clawscan`.
   cross-cutting abstractions.
 - Keep scanner evidence raw. Scanner adapters should emit the upstream JSON or
   a small wrapper around skipped/error state, not a normalized policy summary.
-- Add comments only for non-obvious contracts, such as secret redaction,
-  artifact compatibility, or benchmark scoring semantics.
+- Omit explanatory source comments. Use clear names for redaction and artifact
+  handling, and test observable redaction, compatibility and scoring behavior.
+- During comment cleanup, keep legal notices, shebangs, build constraints,
+  verified scanner suppressions and other directives a tool reads. Preserve
+  public documentation, runtime strings and fixture contents.
 
 ## Scanner And Judge Rules
 
