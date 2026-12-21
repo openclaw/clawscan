@@ -202,12 +202,28 @@ def qualify(candidate, current, output, manifest):
     for name in ["runtime", "home", "outputs", "tmp", "work"]:
         (output / name).mkdir()
     constraints = {}
+    overrides = {}
     test_tools = {}
     for scanner in ["skillspector", "aig"]:
         path = current / "scripts/runtime-image" / f"{scanner}-test-requirements.txt"
         data = path.read_bytes()
+        requirements = data.decode()
+        pytest_version = re.escape(manifest["expected_packages"][scanner]["pytest"])
+        pins = [
+            line
+            for line in requirements.splitlines()
+            if re.fullmatch(rf"pytest=={pytest_version} --hash=sha256:[0-9a-f]{{64}}", line)
+        ]
+        require(len(pins) == 1, f"{scanner} needs exactly one hash-pinned pytest override")
+        override = output / f"{scanner}-pytest-override.txt"
+        override.write_text(pins[0] + "\n")
         constraints[scanner] = path
-        test_tools[scanner] = {"sha256": digest(data), "requirements": data.decode()}
+        overrides[scanner] = override
+        test_tools[scanner] = {
+            "sha256": digest(data),
+            "requirements": requirements,
+            "pytest_override": pins[0],
+        }
     (output / "inputs.json").write_text(
         json.dumps({**manifest, "test_tool_constraints": test_tools}, indent=2) + "\n"
     )
@@ -270,7 +286,11 @@ def qualify(candidate, current, output, manifest):
         run(
             "install-" + scanner,
             ["/bin/sh", installer, scanner],
-            {**env, "UV_CONSTRAINT": str(constraints[scanner])},
+            {
+                **env,
+                "UV_CONSTRAINT": str(constraints[scanner]),
+                "UV_OVERRIDE": str(overrides[scanner]),
+            },
         )
     interpreters = {
         "skillspector": (output / "runtime/clawscan-scanner-bin/skillspector")
