@@ -266,8 +266,7 @@ def qualify(candidate, current, output, manifest):
     env["CLAWSCAN_SOURCE_DIR"] = str(candidate)
     installer = str(worker / "scripts/security/install-clawscan-scanners.sh")
     for scanner in ["skillspector", "aig"]:
-        # Keep the historical installer exact while replaying its observed test
-        # dependencies, including the distinct scanner-owned packaging versions.
+        # The same installer uses scanner-specific, hash-pinned test tools.
         run(
             "install-" + scanner,
             ["/bin/sh", installer, scanner],
