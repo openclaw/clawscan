@@ -1,15 +1,15 @@
 diff --git a/mcp_scan/agent/agent.py b/mcp_scan/agent/agent.py
-index 18aa6c5..b5942db 100644
+index 18aa6c5..6cad533 100644
 --- a/mcp_scan/agent/agent.py
 +++ b/mcp_scan/agent/agent.py
 @@ -17,13 +17,15 @@
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
  import os
 +import re
  import time
  from typing import Any
- 
+
 -from mcp_scan.agent.base_agent import BaseAgent
 +from mcp_scan.agent.base_agent import AuditOutputError, BaseAgent
  from mcp_scan.tools.dispatcher import ToolDispatcher
@@ -21,7 +21,7 @@ index 18aa6c5..b5942db 100644
  from mcp_scan.utils.pre_scan import pre_scan
 @@ -165,6 +167,24 @@ def is_vuln_review_output(content: str) -> bool:
      return "<vuln>" in content or "<empty>" in content
- 
+
  
 +def _require_parsed_audit(audit_result: str, vuln_results: list) -> None:
 +    """ClawScan: accept only an explicit empty result or fully parsed findings.
@@ -43,7 +43,7 @@ index 18aa6c5..b5942db 100644
 +
  class ScanStage:
      """定义扫描的一个阶段"""
- 
+
 @@ -200,6 +220,7 @@ class ScanPipeline:
          context_data: dict[str, Any] = None,
          inject_repo_tree: bool = False,
@@ -52,57 +52,52 @@ index 18aa6c5..b5942db 100644
      ) -> str:
          logger.info(f"=== 阶段 {stage.stage_id}: {stage.name} ===")
          mcpLogger.new_plan_step(stepId=stage.stage_id, stepName=stage.name)
-@@ -225,6 +246,8 @@ class ScanPipeline:
-             language=stage.language,
-         )
-         agent.set_repo_dir(repo_dir)
+@@ -257,6 +278,9 @@ class ScanPipeline:
+             user_msg += "\n\nLanguage: You MUST write the entire final audit report (all reason/category text fields) in English."
+
+         agent.add_user_message(user_msg)
 +        if coverage:
 +            agent.set_coverage(coverage)
-         await agent.initialize()
- 
-         # 构造用户消息（根据 language 选择中/英文引导语）
-@@ -240,6 +263,9 @@ class ScanPipeline:
-             else:
-                 user_msg += f"\n\n以下是该项目的完整目录结构，供你参考：\n```\n{repo_tree}\n```"
- 
-+        if coverage:
-+            user_msg += f"\n\n{coverage.briefing()}"
-+
-         if inject_pre_scan:
-             pre_scan_hints = pre_scan(repo_dir)
-             if pre_scan_hints:
-@@ -432,6 +458,7 @@ markdown格式返回
++            agent.history[-1]["content"] += f"\n\n{coverage.briefing()}"
+
+         # 运行并返回结果
+         result = await agent.run()
+@@ -432,6 +456,7 @@ markdown格式返回
              """
              output_format = audit_ret_format + "\n\n" + _VULN_XML_FORMAT_ZH
- 
+
 +        coverage = AuditCoverage(repo_dir)
          audit_result = await self.pipeline.execute_stage(
              ScanStage(
                  "1",
-@@ -445,11 +472,13 @@ markdown格式返回
+@@ -445,11 +470,13 @@ markdown格式返回
              prompt,
              inject_repo_tree=True,
              inject_pre_scan=True,
 +            coverage=coverage,
          )
- 
+
          # Extract vuln results from the <vuln> XML output
          extractor = VulnerabilityExtractor()
          vuln_results = extractor.extract_vulnerabilities(audit_result)
 +        _require_parsed_audit(audit_result or "", vuln_results)
- 
+
          # Fallback: if extraction fails, use extract_result as a fallback
          if not vuln_results:
-@@ -471,6 +500,7 @@ markdown格式返回
+@@ -471,8 +498,11 @@ markdown格式返回
                  "language": top_language,
                  "end_time": time.time(),
                  "results": vuln_results,
 +                "coverage": coverage.summary(),
              }
          )
++        if coverage.exhausted or coverage.unread_chars():
++            result_meta["scanNote"] = "possibly-incomplete"
          _warn_if_scan_incomplete(audit_result, vuln_results, result_meta)
+         mcpLogger.result_update(result_meta)
+         return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..34f9b59 100644
+index aec07f9..e308486 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,12 @@ from __future__ import annotations
@@ -110,7 +105,7 @@ index aec07f9..34f9b59 100644
  import re
  import uuid
 +from collections import Counter
- 
+
  from mcp_scan.tools.dispatcher import ToolDispatcher
 +from mcp_scan.utils import strip_surrogates
  from mcp_scan.utils.aig_logger import mcpLogger
@@ -119,7 +114,7 @@ index aec07f9..34f9b59 100644
  from mcp_scan.utils.loging import logger
  from mcp_scan.utils.parse import clean_content, parse_tool_invocations
 @@ -32,6 +35,21 @@ from mcp_scan.utils.tool_context import ToolContext
- 
+
  _MAX_HISTORY_TOOL_RESULT_CHARS = 40000
  _TOOL_RESULT_PREVIEW_CHARS = 20000
 +# An unclosed block is kept too, so the report parser rejects it.
@@ -137,7 +132,7 @@ index aec07f9..34f9b59 100644
 +
 +    def __init__(self, reason: str):
 +        super().__init__(f"ClawScan audit output invalid: {reason}")
- 
+
  
  class BaseAgent:
 @@ -70,6 +88,9 @@ class BaseAgent:
@@ -150,75 +145,146 @@ index aec07f9..34f9b59 100644
          # 在模型上下文窗口达到 60% 左右时开始压缩，给后续输出和工具结果留余量。
          self.max_history_tokens = max(int(self.llm.context_window * 0.6), 1)
          # 压缩时保留最近若干条对话，避免丢失当前执行轨迹。
-@@ -87,6 +108,10 @@ class BaseAgent:
+@@ -87,6 +108,29 @@ class BaseAgent:
      def set_repo_dir(self, repo_dir: str):
          self.repo_dir = repo_dir
- 
+
 +    def set_coverage(self, coverage: AuditCoverage):
 +        self.coverage = coverage
++        coverage.set_batch_limit(self._request_room(self.history) - 2048)
 +        self.max_iter = coverage.max_steps
++
++    def _request_room(self, messages: list[dict]) -> int:
++        """Budget one token per UTF-8 byte, chat framing and 2048 reply tokens."""
++        used = sum(len(message["content"].encode()) + 16 for message in messages)
++        return self.llm.context_window - used - 2048
++
++    def _check_request(self, messages: list[dict]) -> None:
++        if self.coverage and self._request_room(messages) < 0:
++            raise AuditOutputError("audit request exceeds the configured model context window")
++
++    def _prepare_unread(self) -> None:
++        if not self.coverage or not self.coverage.unread_chars():
++            return
++        room = self._request_room(self.history) - 1536
++        if room < self.coverage.batch_bytes and len(self.history) > 3:
++            self.compact_history(keep=1)
++            room = self._request_room(self.history) - 1536
++        self.coverage.set_batch_limit(room)
 +
      def should_compact_history(self, usage: dict | None = None) -> bool:
          if len(self.history) - 2 <= self.keep_recent_msgs:
              return False
-@@ -136,7 +161,10 @@ class BaseAgent:
+@@ -97,8 +141,10 @@ class BaseAgent:
+             return prompt_tokens >= self.max_history_tokens
+         return len(self.history) > 24
+
+-    def compact_history(self):
+-        recent_start = max(2, len(self.history) - self.keep_recent_msgs)
++    def compact_history(self, keep: int | None = None):
++        if keep is None:
++            keep = self.keep_recent_msgs
++        recent_start = max(2, len(self.history) - keep)
+
+         msgs_to_compact = []
+         if self.summary_memory:
+@@ -111,6 +157,7 @@ class BaseAgent:
+
+         compact_prompt = prompt_manager.load_template("compact")
+         msgs_to_compact.append({"role": "user", "content": compact_prompt})
++        self._check_request(msgs_to_compact)
+         compacted_msgs = self.llm.chat(msgs_to_compact)
+         self.summary_memory = compacted_msgs
+
+@@ -118,7 +165,7 @@ class BaseAgent:
+             self.original_task = self.history[1]["content"]
+
+         system_prompt = self.history[0]
+-        recent_msgs = self.history[-self.keep_recent_msgs :]
++        recent_msgs = self.history[recent_start:]
+         self.history = [
+             system_prompt,
+             {"role": "user", "content": self._build_task_message()},
+@@ -136,7 +183,10 @@ class BaseAgent:
          return prompt_manager.format_prompt(template_name, **format_kwargs)
- 
+
      def next_prompt(self):
 -        return prompt_manager.format_prompt("next_prompt", round=self.iter)
 +        prompt = prompt_manager.format_prompt("next_prompt", round=self.iter)
 +        if self.coverage:
 +            prompt += "\n" + self.coverage.status(self.iter + 1, self.max_iter)
 +        return prompt
- 
+
      async def run(self):
          await self.initialize()
-@@ -209,6 +237,9 @@ class BaseAgent:
- 
+@@ -147,6 +197,9 @@ class BaseAgent:
+         result = ""
+         while not self.is_finished and self.iter < self.max_iter:
+             logger.debug(f"\n{'=' * 50}\nIteration {self.iter}\n{'=' * 50}")
++            if self.coverage and self._request_room(self.history) < 0 and len(self.history) > 4:
++                self.compact_history(keep=2)
++            self._check_request(self.history)
+             response, usage = self.llm.chat(self.history, self.debug, ret_usage=True)
+             logger.debug(f"LLM Response: {response}")
+
+@@ -165,6 +218,8 @@ class BaseAgent:
+                 self.compact_history()
+
+         if not self.is_finished:
++            if self.coverage:
++                self.coverage.exhausted = True
+             logger.warning(f"Max iterations ({self.max_iter}) reached")
+             mcpLogger.status_update(
+                 self.step_id,
+@@ -209,6 +264,9 @@ class BaseAgent:
+
          mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
- 
+
 +        if self._deliver_unread(tool_name):
 +            return None
 +
          if tool_name == "finish":
              self.is_finished = True
              logger.info("Finish tool called, final result formatted.")
-@@ -223,6 +254,7 @@ class BaseAgent:
+@@ -223,6 +281,7 @@ class BaseAgent:
                  result = clean_content(last_msg)
              else:
                  result = await self._format_final_output()
 +            result = self._with_held_findings(result)
- 
+
              mcpLogger.action_log(tool_id, tool_name, self.step_id, result)
              return result
-@@ -237,6 +269,7 @@ class BaseAgent:
+@@ -237,6 +296,7 @@ class BaseAgent:
              folder=self.repo_dir,
              tool_dispatcher=self.dispatcher,
          )
 +        context.coverage = self.coverage
- 
+
          # 通过 Dispatcher 调用工具
          tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
-@@ -247,6 +280,8 @@ class BaseAgent:
+@@ -247,6 +307,8 @@ class BaseAgent:
              tool_args,
              str(tool_result),
          )
 +        if self.coverage:
 +            self.coverage.settle(result_message == str(tool_result))
- 
+
          # 添加下一轮提示
          next_p = self.next_prompt()
-@@ -265,7 +300,72 @@ class BaseAgent:
- 
+@@ -265,7 +327,85 @@ class BaseAgent:
+
          return None
- 
+
 +    def _deliver_unread(self, tool_name: str | None) -> bool:
 +        """ClawScan: hand over unread text when the model stops reading too early.
 +
 +        That is when it calls finish, or spends a step on something else while
 +        the remaining steps are only enough to show the rest.
 +        """
-+        if not self.coverage or tool_name == "read_unread":
++        if not self.coverage:
++            return False
++        if tool_name == "read_unread":
++            self._prepare_unread()
 +            return False
 +        required = self.coverage.batches_left()
 +        steps_after = self.max_iter - self.iter - 1
@@ -230,12 +296,15 @@ index aec07f9..34f9b59 100644
 +            reason = (
 +                "The audit is not finished: the text below has not been shown to you yet. "
 +                "Findings you just reported are kept: repeat each in your final report under the same title, or, if "
-+                "code you read later disproves one, write <disproved>its title</disproved>. Continue the audit."
++                "code you read later disproves one, write <disproved>its unique title</disproved>. For a shared "
++                "title, copy its exact <title>, <file>, <line_start> and <risk_type> elements in that order "
++                "inside <disproved>...</disproved>. Continue the audit."
 +            )
 +        elif steps_after <= required + FINISH_RESERVE_STEPS:
 +            reason = "Your last call was not run: the remaining steps are needed for the unread text below."
 +        else:
 +            return False
++        self._prepare_unread()
 +        batch = self.coverage.next_batch()
 +        message = f"{reason}\n<data>{strip_surrogates(batch)}</data>"
 +        self.coverage.settle(True)
@@ -257,9 +326,16 @@ index aec07f9..34f9b59 100644
 +                self.held_findings[self.held_findings.index(same)] = finding
 +
 +    def _drop_disproved(self, report: str) -> None:
-+        """Withdraw a held finding the model disproves, if its title names exactly one."""
-+        for title in _DISPROVED.findall(_VULN_BLOCK.sub("", report)):
-+            named = [finding for finding in self.held_findings if _finding_key(finding)[0] == title.strip()]
++        """Withdraw only a unique title or an exact, unambiguous finding key."""
++        for selector in _DISPROVED.findall(_VULN_BLOCK.sub("", report)):
++            selector = selector.strip()
++            if selector.startswith("<title>"):
++                key = _finding_key(selector)
++                if not all(key):
++                    continue
++                named = [item for item in self.held_findings if _finding_key(item) == key]
++            else:
++                named = [item for item in self.held_findings if _finding_key(item)[0] == selector]
 +            if len(named) == 1:
 +                self.held_findings.remove(named[0])
 +
@@ -281,7 +357,15 @@ index aec07f9..34f9b59 100644
          next_p = self.next_prompt()
          if self.language == "en":
              reminder = (
-@@ -414,6 +514,13 @@ class BaseAgent:
+@@ -405,6 +545,7 @@ class BaseAgent:
+         )
+         recent_history.append({"role": "user", "content": formatting_prompt})
+         final_output = ""
++        self._check_request(recent_history)
+         for _ in range(3):
+             final_output = self.llm.chat(recent_history)
+             logger.info(f"Final Output: {final_output}")
+@@ -414,6 +555,13 @@ class BaseAgent:
                      break
              else:
                  break
@@ -293,7 +377,7 @@ index aec07f9..34f9b59 100644
 +                "final report did not match the required output format after 3 attempts"
 +            )
          return final_output
- 
+
      def _build_task_message(self) -> str:
 diff --git a/mcp_scan/tools/__init__.py b/mcp_scan/tools/__init__.py
 index deecaea..38f545c 100644
@@ -301,7 +385,7 @@ index deecaea..38f545c 100644
 +++ b/mcp_scan/tools/__init__.py
 @@ -17,8 +17,8 @@
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
  # 自动导入所有工具模块，触发 @register_tool 装饰器的执行
 -from mcp_scan.tools.execute import execute_actions
 -from mcp_scan.tools.file import read_file
@@ -326,7 +410,7 @@ index 14e958a..2ef7d8e 100644
 @@ -28,6 +28,23 @@ from mcp_scan.utils.prompt_manager import prompt_manager
  if TYPE_CHECKING:  # pragma: no cover
      from mcp_scan.utils.tool_context import ToolContext
- 
+
 +# ClawScan: a static audit reads untrusted code. Only these confined read-only
 +# tools are offered or callable, matched on canonical (trimmed, lowercase) names
 +# because tool lookup is case-insensitive.
@@ -355,9 +439,9 @@ index 14e958a..2ef7d8e 100644
 -            prompt = get_tools_prompt([])
 +            # ClawScan: static scans offer only the confined read-only tools.
 +            prompt = get_tools_prompt(sorted(_STATIC_ALLOWED_TOOLS))
- 
+
          return prompt
- 
+
 @@ -128,6 +145,14 @@ class ToolDispatcher:
          # 动态扫描模式下的工具白名单拦截：
          # 防止恶意 MCP 工具描述中的 prompt injection 诱导 agent 调用
@@ -380,13 +464,13 @@ index da78bec..e7f37df 100644
 @@ -16,59 +16,19 @@
  # Tencent Zhuque Lab (https://github.com/Tencent/AI-Infra-Guard) in its
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
 -import subprocess
  from typing import Any
- 
+
 -from mcp_scan.tools.registry import register_tool
 -from mcp_scan.utils.loging import logger
- 
+
 -
 -@register_tool
  def execute_shell(command: str, timeout: int = 30, cwd: str | None = None) -> dict[str, Any]:
@@ -397,7 +481,7 @@ index da78bec..e7f37df 100644
 -        timeout: 超时时间（秒），默认 30 秒
 -        cwd: 执行命令的工作目录（可选）
 +    """ClawScan: shell execution is removed from this build.
- 
+
 -    Returns:
 -        包含执行结果的字典
 +    Static audits read untrusted code, so this function never runs a command and
@@ -576,7 +660,7 @@ index 0000000..8f963e2
 +    return {"message": message + ". Read around a match with read_file_chunk(file_path, offset).", "data": output}
 diff --git a/mcp_scan/tools/file/inspect_file_schema.xml b/mcp_scan/tools/file/inspect_file_schema.xml
 new file mode 100644
-index 0000000..b44971c
+index 0000000..3f0df22
 --- /dev/null
 +++ b/mcp_scan/tools/file/inspect_file_schema.xml
 @@ -0,0 +1,58 @@
@@ -605,7 +689,7 @@ index 0000000..b44971c
 +        </examples>
 +    </tool>
 +    <tool name="read_unread">
-+        <description>Return the next text in the audited directory that you have not been shown yet, up to 36000 characters from as many files as fit. Call it repeatedly to read the whole directory in the fewest steps. A long file continues in the next call.</description>
++        <description>Return the next text in the audited directory that you have not been shown yet, up to 36000 UTF-8 bytes from as many files as fit in the model window. Call it repeatedly to read the whole directory in the fewest steps. A long file continues in the next call.</description>
 +        <parameters></parameters>
 +        <returns type="Dict[str, Any]">
 +            <description>data: sections headed by file path and character range; empty when everything has been shown.</description>
@@ -644,7 +728,7 @@ index cc62764..23e5081 100644
 +++ b/mcp_scan/tools/file/read_file.py
 @@ -24,6 +24,10 @@ from mcp_scan.utils.loging import logger
  from mcp_scan.utils.tool_context import ToolContext
- 
+
  
 +READ_FILE_MAX_CHARS = 30000
 +READ_FILE_MAX_BYTES = 64 * 1024 * 1024
@@ -656,7 +740,7 @@ index cc62764..23e5081 100644
 @@ -65,11 +69,33 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
                  "message": f"Path is not a file: {file_path}",
              }
- 
+
 -        with open(file_path, encoding="utf-8") as f:
 +        # ClawScan: bounded size, and invalid UTF-8 is replaced rather than
 +        # treated as binary, as Node does when it loads the file.
@@ -667,9 +751,9 @@ index cc62764..23e5081 100644
 +            }
 +        with open(file_path, encoding="utf-8", errors="replace") as f:
              content = f.read()
- 
+
          logger.info(f"Read file: {file_path} ({len(content)} chars)")
- 
+
 +        # ClawScan: the agent history keeps only a prefix of results over 40000
 +        # characters, so a large file is returned in bounded chunks and the
 +        # remainder must be read explicitly.
@@ -686,7 +770,7 @@ index cc62764..23e5081 100644
 +                "data": content[:READ_FILE_MAX_CHARS],
 +            }
          return {"data": content}
- 
+
      except UnicodeDecodeError:
 diff --git a/mcp_scan/tools/mcp_tool/mcp_tool.py b/mcp_scan/tools/mcp_tool/mcp_tool.py
 index 14fba93..65e7dae 100644
@@ -704,13 +788,13 @@ index 14fba93..65e7dae 100644
 +        raise ValueError("Remote MCP destinations chosen by the model are not allowed")
      if url:
          return MCPTools(url=url, transport=transport)  # type: ignore
- 
+
 diff --git a/mcp_scan/utils/audit_coverage.py b/mcp_scan/utils/audit_coverage.py
 new file mode 100644
-index 0000000..0303aa3
+index 0000000..f378a1e
 --- /dev/null
 +++ b/mcp_scan/utils/audit_coverage.py
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,245 @@
 +# ClawScan addition: the harness, not the model, knows which text of the audited
 +# directory the model has been shown. Reads are recorded only once their whole
 +# result is in the agent's history, and unread text is handed over in batches.
@@ -749,9 +833,10 @@ index 0000000..0303aa3
 +
 +
 +class _File:
-+    def __init__(self, path: str, length: int, priority: int):
++    def __init__(self, path: str, text: str, priority: int):
 +        self.path = path
-+        self.length = length
++        self.length = len(text)
++        self.multibyte = None if text.isascii() else text
 +        self.priority = priority
 +        self.shown: list[tuple[int, int]] = []
 +
@@ -805,6 +890,7 @@ index 0000000..0303aa3
 +
 +class AuditCoverage:
 +    def __init__(self, repo_dir: str):
++        self.exhausted = False
 +        self.files: dict[str, _File] = {}
 +        self.unlisted: list[str] = []
 +        self.pending: list[tuple[str, int, int]] = []
@@ -829,14 +915,18 @@ index 0000000..0303aa3
 +                    self.unlisted.append(path)
 +                    continue
 +                if text:
-+                    self.files[real] = _File(path, len(text), _priority(os.path.relpath(path, repo_dir)))
++                    self.files[real] = _File(path, text, _priority(os.path.relpath(path, repo_dir)))
 +        self.total_chars = sum(file.length for file in self.files.values())
++        self.set_batch_limit(BATCH_MAX_CHARS)
++
++    def set_batch_limit(self, available: int) -> None:
++        self.batch_bytes = min(BATCH_MAX_CHARS, available)
 +        batches = self.batches_left()
 +        if batches > MAX_READ_STEPS:
 +            raise PackageTooLargeError(
 +                f"ClawScan audit not started: showing the package's {self.total_chars} readable characters in "
 +                f"{len(self.files)} files takes {batches} reading steps, and one audit allows {MAX_READ_STEPS} "
-+                f"(about {MAX_READ_STEPS * BATCH_MAX_CHARS} characters). "
++                f"(about {MAX_READ_STEPS * self.batch_bytes} UTF-8 bytes). "
 +                "Ship less generated or vendored code."
 +            )
 +        self.max_steps = min(MAX_STEPS, max(MIN_STEPS, batches + EXPLORE_STEPS))
@@ -850,18 +940,25 @@ index 0000000..0303aa3
 +
 +    def _sections(self):
 +        """Yield (batch number, file, start, end, header) for all unread text."""
-+        batch, room = 1, BATCH_MAX_CHARS
++        batch, room = 1, self.batch_bytes
 +        for file in self.unread_files():
 +            for lo, hi in file.gaps():
 +                while lo < hi:
 +                    space = room - _header_chars(file)
-+                    if space < min(hi - lo, MIN_SECTION_CHARS):
-+                        batch, room = batch + 1, BATCH_MAX_CHARS
++                    if space < min(hi - lo, MIN_SECTION_CHARS) and room != self.batch_bytes:
++                        batch, room = batch + 1, self.batch_bytes
 +                        continue
++                    if space < 4:
++                        raise PackageTooLargeError("ClawScan context window too small for a file header and text")
 +                    end = min(hi, lo + space)
++                    size = end - lo
++                    if file.multibyte is not None:
++                        part = file.multibyte[lo:end].encode()[:space].decode(errors="ignore")
++                        end = lo + len(part)
++                        size = len(part.encode())
 +                    header = f"\n===== {file.path} characters {lo}-{end} of {file.length} =====\n"
 +                    yield batch, file, lo, end, header
-+                    room -= len(header) + end - lo
++                    room -= len(header.encode(errors="replace")) + size
 +                    lo = end
 +
 +    def batches_left(self) -> int:
@@ -937,21 +1034,25 @@ index 0000000..0303aa3
 +
 +
 +def _header_chars(file: _File) -> int:
-+    return len(file.path) + 64
++    return len(file.path.encode(errors="replace")) + 64
 +
 +
 +def _decode(path: str) -> str:
 +    with open(path, encoding="utf-8", errors="replace") as f:
 +        return f.read()
 diff --git a/mcp_scan/utils/sarif_formatter.py b/mcp_scan/utils/sarif_formatter.py
-index c7db0ae..a0f4c3e 100644
+index c7db0ae..07e9add 100644
 --- a/mcp_scan/utils/sarif_formatter.py
 +++ b/mcp_scan/utils/sarif_formatter.py
-@@ -341,4 +341,7 @@ def to_sarif(result_meta: dict[str, Any], tool_version: str = "0.0.0", language:
+@@ -341,4 +341,11 @@ def to_sarif(result_meta: dict[str, Any], tool_version: str = "0.0.0", language:
              }
          ],
      }
 +    if result_meta.get("coverage"):
 +        # ClawScan: say what the model was shown and which files it was not.
-+        sarif_doc["runs"][0]["properties"]["coverage"] = result_meta["coverage"]
++        properties = sarif_doc["runs"][0]["properties"]
++        coverage = result_meta["coverage"]
++        properties["coverage"] = coverage
++        if coverage["shownCharacters"] != coverage["readableCharacters"]:
++            properties["scanNote"] = "possibly-incomplete"
      return sarif_doc

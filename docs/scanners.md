@@ -374,26 +374,33 @@ result over 40,000 characters in the model's history, so the patch also caps
 `read_file_chunk` (character-offset reads) and `search_files` (bounded literal
 search) so the rest of a large or compiled file is visible to the model.
 
-Upstream also stops after a fixed 80 steps with one tool call each, and leaves
+The [original plugin integration](https://github.com/openclaw/clawscan/commit/56d17aaa423cdb1ed87aeda970b9a2b30eed7dd8)
+used an upstream loop that stops after a fixed 80 steps with one tool call each, and leaves
 it to the model to remember what it has read, so an audit of a larger package
 could run out of steps with files unread, or finish without opening them. The
 patched runtime tracks which text of each file the model has been shown:
 
-- `read_unread` returns the next unshown text, up to 36,000 characters from as
-  many files as fit. The prompt states the package size and step budget, and
+- `read_unread` returns the next unshown text, up to 36,000 UTF-8 bytes from as
+  many files as fit. Both explicit and forced reads budget one token per UTF-8
+  byte against the configured context window, including retained messages,
+  framing and space for the reply. Older turns are summarized as needed. The prompt states the package size and step budget, and
   every step reports what is left.
 - Calling `finish` early returns unread text instead of finishing. Findings
-  already reported stay in the report unless the model explicitly disproves them. When the remaining steps are
+  already reported stay in the report unless the model explicitly disproves
+  them. A unique title or the exact title, file, starting line and risk type
+  identifies a single held finding. When the remaining steps are
   only enough to show the unread text, other calls return unread text too.
 - The budget is 80 steps, rising to at most 110 for packages with more text.
 - Binary files, valid flat source maps and npm lockfiles are not read
   automatically. The prompt names the first 40 and `properties.coverage` lists
   them all. `node_modules`, `.venv` and `venv` content comes
   last.
-- One audit can show about 2.5 million characters. A larger package fails before
+- One audit fits at most about 2.5 MB of readable UTF-8 text, less with small windows. A larger package fails before
   any model call, with its size and that limit in the error.
 
-An audit that runs out of steps with text unread still fails. The SARIF run
+An audit that runs out of steps or leaves readable text unseen records
+`scanNote: possibly-incomplete` even if a fallback report parses. Neither live
+scans nor evidence-only imports accept that marker as a completed audit. The SARIF run
 records the totals and the files not read automatically in `properties.coverage`. The image build runs
 all of those checks and fails if the patch stops applying or the registered
 tools change. It also runs the real `aig-mcp-scan` CLI against a

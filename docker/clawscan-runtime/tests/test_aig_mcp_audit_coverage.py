@@ -120,6 +120,12 @@ def test_a_model_that_never_finishes_still_fails_the_scan(tmp_path):
             [("A", "a.js"), ("B", "b.js")],
         ),
         ([("A", "a.js"), ("A", "b.js")], ["<disproved>A</disproved>"], [("A", "a.js"), ("A", "b.js")]),
+        (
+            [("A", "a.js"), ("A", "b.js")],
+            ["<disproved><title>A</title><file>b.js</file><line_start>1</line_start>"
+             "<risk_type>MCP01: Token Mismanagement</risk_type></disproved>"],
+            [("A", "a.js")],
+        ),
     ],
 )
 def test_early_findings_stay_unless_disproved(tmp_path, first, last, expected):
@@ -252,3 +258,43 @@ def test_code_cannot_hide_from_coverage_behind_a_file_name(tmp_path):
     listed = {file.path.rsplit("/", 1)[1] for file in coverage.unread_files()}
     assert {"evil.map", "package-lock.json", "nul.js", "routes.map", "extra.js.map"} <= listed
     assert {path.rsplit("/", 1)[1] for path in coverage.unlisted} == {"real.js.map", "icon.png"}
+
+
+@pytest.mark.parametrize("forced", [True, False])
+def test_dense_unread_batches_fit_the_model_window(tmp_path, monkeypatch, forced):
+    window = 65536
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", str(window))
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    (plugin / "notes.md").write_text("日" * 40000)
+
+    def reply(body):
+        prompt = body["messages"][-1]["content"]
+        if forced or "All readable text has been shown" in prompt:
+            return f"<empty>\n{FINISH}"
+        return "Reading.\n<function=read_unread></function>"
+
+    result, sarif, model = audit(tmp_path, reply)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert_fully_shown(sarif["runs"][0])
+    assert max(sum(len(m["content"].encode()) for m in r["messages"]) for r in model.requests) < window
+    assert sum(r["messages"][-1]["content"].count("日") for r in model.requests) >= 40000
+
+
+def test_exhausted_audit_with_parseable_fallback_is_incomplete(tmp_path):
+    make_plugin(tmp_path, files=1, chars_each=100)
+
+    def reply(body):
+        if "[audit budget]" in body["messages"][-1]["content"] or len(body["messages"]) == 2:
+            return "Reading.\n<function=read_unread></function>"
+        return "<empty>"
+
+    result, sarif, _ = audit(tmp_path, reply)
+    assert "Max iterations (80) reached" in result.stderr
+    assert sarif["runs"][0]["properties"]["scanNote"] == "possibly-incomplete"
+
+
+def test_saved_partial_coverage_overrides_complete_note(tmp_path):
+    from mcp_scan.utils.sarif_formatter import to_sarif
+
+    meta = {"results": [], "scanNote": "complete", "coverage": {"readableCharacters": 100, "shownCharacters": 99}}
+    assert to_sarif(meta)["runs"][0]["properties"]["scanNote"] == "possibly-incomplete"
