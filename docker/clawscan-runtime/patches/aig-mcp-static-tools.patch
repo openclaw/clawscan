@@ -132,7 +132,7 @@ index 18aa6c5..15bb0d4 100644
          mcpLogger.result_update(result_meta)
          return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..b35d219 100644
+index aec07f9..3c46044 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,13 @@ from __future__ import annotations
@@ -219,6 +219,7 @@ index aec07f9..b35d219 100644
 +        message["content"] = task + coverage.briefing(steps=MAX_STEPS)
 +        room = self._request_room(self.history)
 +        self.compact_reads = room < 3072
++        self.read_framing = 512 if self.compact_reads else 1536
 +        framing = 768 if self.compact_reads else 2048
 +        coverage.admit(room - framing)
 +        self.max_iter = coverage.max_steps
@@ -244,11 +245,10 @@ index aec07f9..b35d219 100644
 +    def _prepare_read(self) -> None:
 +        if not self.coverage:
 +            return
-+        framing = 512 if self.compact_reads else 1536
-+        room = self._request_room(self.history) - framing
++        room = self._request_room(self.history) - self.read_framing
 +        if room < self.coverage.admitted_bytes and len(self.history) > 3:
 +            self.compact_history(keep=1)
-+            room = self._request_room(self.history) - framing
++            room = self._request_room(self.history) - self.read_framing
 +        self.coverage.batch_bytes = max(0, min(self.coverage.admitted_bytes, room))
 +
 +    def _defer_read(self) -> bool:
@@ -280,15 +280,17 @@ index aec07f9..b35d219 100644
 
          msgs_to_compact = []
          if self.summary_memory:
-@@ -111,6 +214,7 @@ class BaseAgent:
+@@ -111,6 +214,9 @@ class BaseAgent:
 
          compact_prompt = prompt_manager.load_template("compact")
          msgs_to_compact.append({"role": "user", "content": compact_prompt})
++        if self.coverage and self.summary_memory:
++            self._fit_summary(msgs_to_compact, 0, "", 0)
 +        self._check_request(msgs_to_compact)
          compacted_msgs = self.llm.chat(msgs_to_compact)
          self.summary_memory = compacted_msgs
 
-@@ -118,7 +222,7 @@ class BaseAgent:
+@@ -118,12 +224,26 @@ class BaseAgent:
              self.original_task = self.history[1]["content"]
 
          system_prompt = self.history[0]
@@ -297,7 +299,26 @@ index aec07f9..b35d219 100644
          self.history = [
              system_prompt,
              {"role": "user", "content": self._build_task_message()},
-@@ -136,7 +240,12 @@ class BaseAgent:
+             *recent_msgs,
+         ]
++        if self.coverage:
++            reserve = self.read_framing + self.coverage.admitted_bytes if self.coverage.unread_chars() else 0
++            self._fit_summary(self.history, 1, self.original_task, reserve)
++
++    def _fit_summary(self, messages: list[dict], index: int, required: str, reserve: int) -> None:
++        if self._request_room(messages) >= reserve:
++            return
++        messages[index]["content"] = required
++        prefix = "\n\nPartial prior summary: "
++        room = self._request_room(messages) - reserve - len(prefix.encode())
++        if room > 0:
++            preview = self.summary_memory.encode()[:room].decode(errors="ignore")
++            messages[index]["content"] += prefix + preview
++
+
+     async def generate_system_prompt(self):
+         tools_prompt = await self.dispatcher.get_all_tools_prompt()
+@@ -136,7 +256,12 @@ class BaseAgent:
          return prompt_manager.format_prompt(template_name, **format_kwargs)
 
      def next_prompt(self):
@@ -311,7 +332,7 @@ index aec07f9..b35d219 100644
 
      async def run(self):
          await self.initialize()
-@@ -147,6 +256,9 @@ class BaseAgent:
+@@ -147,6 +272,9 @@ class BaseAgent:
          result = ""
          while not self.is_finished and self.iter < self.max_iter:
              logger.debug(f"\n{'=' * 50}\nIteration {self.iter}\n{'=' * 50}")
@@ -321,7 +342,7 @@ index aec07f9..b35d219 100644
              response, usage = self.llm.chat(self.history, self.debug, ret_usage=True)
              logger.debug(f"LLM Response: {response}")
 
-@@ -165,6 +277,8 @@ class BaseAgent:
+@@ -165,6 +293,8 @@ class BaseAgent:
                  self.compact_history()
 
          if not self.is_finished:
@@ -330,7 +351,7 @@ index aec07f9..b35d219 100644
              logger.warning(f"Max iterations ({self.max_iter}) reached")
              mcpLogger.status_update(
                  self.step_id,
-@@ -209,6 +323,12 @@ class BaseAgent:
+@@ -209,6 +339,12 @@ class BaseAgent:
 
          mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
 
@@ -343,7 +364,7 @@ index aec07f9..b35d219 100644
          if tool_name == "finish":
              self.is_finished = True
              logger.info("Finish tool called, final result formatted.")
-@@ -219,14 +339,22 @@ class BaseAgent:
+@@ -219,14 +355,22 @@ class BaseAgent:
              # return its cleaned content directly — skip the redundant
              # _format_final_output() LLM round-trip(s).
              last_msg = self.history[-1]["content"] if self.history else ""
@@ -368,7 +389,7 @@ index aec07f9..b35d219 100644
          # 构造上下文
          context = ToolContext(
              llm=self.llm,
-@@ -237,6 +365,7 @@ class BaseAgent:
+@@ -237,6 +381,7 @@ class BaseAgent:
              folder=self.repo_dir,
              tool_dispatcher=self.dispatcher,
          )
@@ -376,7 +397,7 @@ index aec07f9..b35d219 100644
 
          # 通过 Dispatcher 调用工具
          tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
-@@ -247,11 +376,13 @@ class BaseAgent:
+@@ -247,11 +392,13 @@ class BaseAgent:
              tool_args,
              str(tool_result),
          )
@@ -391,7 +412,7 @@ index aec07f9..b35d219 100644
          if challenge:
              full_message = f"{next_p}\n\n{result_message}\n\n{challenge}"
          else:
-@@ -265,7 +396,88 @@ class BaseAgent:
+@@ -265,7 +412,88 @@ class BaseAgent:
 
          return None
 
@@ -480,7 +501,7 @@ index aec07f9..b35d219 100644
          next_p = self.next_prompt()
          if self.language == "en":
              reminder = (
-@@ -405,6 +617,7 @@ class BaseAgent:
+@@ -405,6 +633,7 @@ class BaseAgent:
          )
          recent_history.append({"role": "user", "content": formatting_prompt})
          final_output = ""
@@ -488,7 +509,7 @@ index aec07f9..b35d219 100644
          for _ in range(3):
              final_output = self.llm.chat(recent_history)
              logger.info(f"Final Output: {final_output}")
-@@ -414,6 +627,13 @@ class BaseAgent:
+@@ -414,6 +643,13 @@ class BaseAgent:
                      break
              else:
                  break

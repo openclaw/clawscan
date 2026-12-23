@@ -523,3 +523,41 @@ def test_clawscan_caller_inventory_is_optional_but_scope_is_not(tmp_path, window
     assert run["properties"]["coverage"]["filesNotShownCount"] == 220
     assert run["properties"]["scanNote"] == "complete"
     assert_fully_shown(run)
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_compaction_leaves_room_for_the_next_read_at_32k(tmp_path, early):
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "CLAW.md").write_text("x" * 2400 + "FINAL_SECTION")
+    scope = "This directory is an OpenClaw Template package, not a standalone MCP server or only a plugin. "
+    scope = scope.ljust(2190, "x") + " Audit the entire exact shipped package."
+    summaries, turns = [], []
+
+    def reply(body):
+        if body["messages"][0]["role"] != "system":
+            summaries.append(body)
+            return "Summary. " + "z" * 591
+        turns.append(body)
+        if early and len(turns) == 1:
+            return FINISH.replace("done", VALID_FINDING)
+        if "All readable text has been shown" in body["messages"][-1]["content"]:
+            return f"<empty>\n{FINISH}"
+        return "Read.\n<function=read_unread></function>"
+
+    model, canary = ModelStub(reply), Canary()
+    try:
+        result = run_entry(tmp_path, model, canary.port, {"DEFAULT_MODEL_CONTEXT_WINDOW": "32768"},
+                           prompt=scope, repo="template")
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert len(summaries) > 1 and "Max iterations" not in result.stderr
+    assert all(scope in r["messages"][1]["content"] for r in turns)
+    assert any("FINAL_SECTION" in r["messages"][-1]["content"] for r in turns)
+    assert all(sum(len(m["content"].encode()) + 16 for m in req["messages"]) <= 32768 - 2048 for req in model.requests)
+    run = json.loads((tmp_path / "out.sarif.json").read_text())["runs"][0]
+    assert run["properties"]["scanNote"] == "complete"
+    assert len(run["results"]) == int(early)
+    assert_fully_shown(run)
