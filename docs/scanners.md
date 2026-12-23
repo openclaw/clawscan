@@ -385,7 +385,9 @@ patched runtime tracks which text of each file the model has been shown:
   byte against the configured context window, including retained messages,
   framing and space for the reply. Older turns are summarized as needed.
   Individual file reads use the same remaining byte budget and return character
-  offsets for continuation. The prompt states the package size and step budget, and
+  offsets for continuation. The 70-read admission check runs before the first
+  model call. Less space on a later turn shrinks only that read; it does not
+  change the admission decision or the total step limit. The prompt states the package size and step budget, and
   every step reports what is left.
 - Calling `finish` early returns unread text instead of finishing. Findings
   already reported stay in the report unless the model explicitly disproves

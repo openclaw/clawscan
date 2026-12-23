@@ -332,3 +332,16 @@ def test_dense_search_fits_without_counting_snippets_as_coverage(tmp_path, monke
     assert result.returncode == 0, result.stderr[-1000:]
     assert "output limit reached" in model.requests[1]["messages"][-1]["content"]
     assert_fully_shown(sarif["runs"][0])
+
+
+def test_short_first_turn_does_not_reject_an_admitted_package(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", "68500")
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    (plugin / "notes.md").write_text("x" * 2450000)
+    first = "Reviewing. " + "a" * 3800 + "\n<function=read_unread></function>"
+    result, sarif, model = audit(tmp_path, [first, f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1200:]
+    assert_fully_shown(sarif["runs"][0])
+    sizes = [r["messages"][-1]["content"].count("x") for r in model.requests]
+    assert 0 < sizes[1] < 35000 < max(sizes[2:])
+    assert sarif["runs"][0]["properties"]["scanNote"] == "complete"

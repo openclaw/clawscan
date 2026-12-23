@@ -97,7 +97,7 @@ index 18aa6c5..6cad533 100644
          mcpLogger.result_update(result_meta)
          return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..ea6ebc8 100644
+index aec07f9..9668d49 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,12 @@ from __future__ import annotations
@@ -151,7 +151,7 @@ index aec07f9..ea6ebc8 100644
 
 +    def set_coverage(self, coverage: AuditCoverage):
 +        self.coverage = coverage
-+        coverage.set_batch_limit(self._request_room(self.history) - 2048)
++        coverage.admit(self._request_room(self.history) - 2048)
 +        self.max_iter = coverage.max_steps
 +
 +    def _request_room(self, messages: list[dict]) -> int:
@@ -167,12 +167,12 @@ index aec07f9..ea6ebc8 100644
 +        if not self.coverage:
 +            return
 +        room = self._request_room(self.history) - 1536
-+        if room < self.coverage.batch_bytes and len(self.history) > 3:
++        if room < self.coverage.admitted_bytes and len(self.history) > 3:
 +            self.compact_history(keep=1)
 +            room = self._request_room(self.history) - 1536
 +        if room < 4:
 +            raise AuditOutputError("model context window has no room for an audit read")
-+        self.coverage.set_batch_limit(room)
++        self.coverage.batch_bytes = min(self.coverage.admitted_bytes, room)
 +
      def should_compact_history(self, usage: dict | None = None) -> bool:
          if len(self.history) - 2 <= self.keep_recent_msgs:
@@ -805,10 +805,10 @@ index 14fba93..65e7dae 100644
 
 diff --git a/mcp_scan/utils/audit_coverage.py b/mcp_scan/utils/audit_coverage.py
 new file mode 100644
-index 0000000..72aa075
+index 0000000..f45afc3
 --- /dev/null
 +++ b/mcp_scan/utils/audit_coverage.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,253 @@
 +# ClawScan addition: the harness, not the model, knows which text of the audited
 +# directory the model has been shown. Reads are recorded only once their whole
 +# result is in the agent's history, and unread text is handed over in batches.
@@ -931,16 +931,17 @@ index 0000000..72aa075
 +                if text:
 +                    self.files[real] = _File(path, text, _priority(os.path.relpath(path, repo_dir)))
 +        self.total_chars = sum(file.length for file in self.files.values())
-+        self.set_batch_limit(BATCH_MAX_CHARS)
++        self.admit(BATCH_MAX_CHARS)
 +
-+    def set_batch_limit(self, available: int) -> None:
-+        self.batch_bytes = min(BATCH_MAX_CHARS, available)
++    def admit(self, available: int) -> None:
++        self.admitted_bytes = min(BATCH_MAX_CHARS, available)
++        self.batch_bytes = self.admitted_bytes
 +        batches = self.batches_left()
 +        if batches > MAX_READ_STEPS:
 +            raise PackageTooLargeError(
 +                f"ClawScan audit not started: showing the package's {self.total_chars} readable characters in "
 +                f"{len(self.files)} files takes {batches} reading steps, and one audit allows {MAX_READ_STEPS} "
-+                f"(about {MAX_READ_STEPS * self.batch_bytes} UTF-8 bytes). "
++                f"(about {MAX_READ_STEPS * self.admitted_bytes} UTF-8 bytes). "
 +                "Ship less generated or vendored code."
 +            )
 +        self.max_steps = min(MAX_STEPS, max(MIN_STEPS, batches + EXPLORE_STEPS))
@@ -952,15 +953,18 @@ index 0000000..72aa075
 +    def unread_chars(self) -> int:
 +        return sum(file.unread() for file in self.files.values())
 +
-+    def _sections(self):
++    def _sections(self, *, current_turn: bool = False):
 +        """Yield (batch number, file, start, end, header) for all unread text."""
-+        batch, room = 1, self.batch_bytes
++        limit = self.batch_bytes if current_turn else self.admitted_bytes
++        batch, room = 1, limit
 +        for file in self.unread_files():
 +            for lo, hi in file.gaps():
 +                while lo < hi:
 +                    space = room - _header_chars(file)
-+                    if space < max(4, min(hi - lo, MIN_SECTION_CHARS)) and room != self.batch_bytes:
-+                        batch, room = batch + 1, self.batch_bytes
++                    if space < max(4, min(hi - lo, MIN_SECTION_CHARS)) and room != limit:
++                        if current_turn:
++                            return
++                        batch, room = batch + 1, limit
 +                        continue
 +                    if space < 4:
 +                        raise PackageTooLargeError("ClawScan context window too small for a file header and text")
@@ -1004,9 +1008,7 @@ index 0000000..72aa075
 +        """Pack unread text into one result and queue the ranges it holds."""
 +        parts = []
 +        path = text = None
-+        for batch, file, lo, end, header in self._sections():
-+            if batch > 1:
-+                break
++        for _, file, lo, end, header in self._sections(current_turn=True):
 +            if file.path != path:
 +                path, text = file.path, _decode(os.path.realpath(file.path))
 +            parts.append(header + text[lo:end])
