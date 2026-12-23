@@ -1,10 +1,10 @@
 {
   "source": {
-    "commit": "355015e9a5b77b022acb3aced39c76a822fbfb2d",
-    "parent": "f2c659fb73adb437be2d60e8773e6e07d880169e",
-    "tree": "9bf87db401a35c77bbd2934a72f49b52bc51c389",
-    "runtime_tree": "9e125cf421bc74f8d88e0ff72302a3dbc0b7bbd6",
-    "diff_sha256": "6f3d1351923c29dfec7d973c5de371cc695fcbb4961b8978bdca8c98cd580502",
+    "commit": "abe8049b0c53617502459af4414710c227d712cd",
+    "parent": "89ee7cefdbdebe3a362615ebf6623d99a225b86b",
+    "tree": "4a5bc8dc37c3914c86de643ecf76f2605d17e554",
+    "runtime_tree": "8e74cd0ebace6672a9a79dba3e739812bf45051b",
+    "diff_sha256": "2e17edfc6c47c7354458801d43c4c044b999260d0fa7102911fba26f8c7e4fb6",
     "files": {
       "docker/clawscan-runtime/Dockerfile": "d5033fb624e9887fefd722b27057760e48422631ff6a92a97ade6ac7c93c0d8d",
       "docker/clawscan-runtime/patches/skillspector-responses.patch": "5a50fbdb2332a6bfcdbf1b6bab289f15fd8d02b61eb3e79c93158836e7169547",
@@ -14,10 +14,10 @@
       "docker/clawscan-runtime/tests/test_skillspector_lazy_workflow_imports.py": "e2c139ceb4aa8279606dbda48ff0ff3f0e281ebbb17e8d40e6c73ed599a4d8e5",
       "docker/clawscan-runtime/tests/test_skillspector_meta_packets.py": "cc9498d5941dcca8fb4c378712efd21a1af81fea21200bd7b1365027dcb904a2",
       "docker/clawscan-runtime/tests/test_skillspector_reference_budget.py": "906ecef01c88b0ce01e5f83760657c8be928cc4fd0f1c1d9fa5d17d184c9fba7",
-      "docker/clawscan-runtime/patches/aig-mcp-static-tools.patch": "46ebc8ba343307cb30e76fa18d6f07805c2a1c1b88780926c10174e3f0b4682f",
+      "docker/clawscan-runtime/patches/aig-mcp-static-tools.patch": "4cd817635f1a13503bbfa7b37b530a3d660d4698d073a7b52398899b2554d0cc",
       "docker/clawscan-runtime/tests/test_aig_mcp_static_tools.py": "ad3c43a1242a2372f3b1ecff39b9be0e914e768fe56576bde7c072127422dbee",
       "docker/clawscan-runtime/tests/test_aig_mcp_entry_network.py": "0b005527269d65ba0de8a18d19602d8886f39e7935f4812c6149b6003d164e5d",
-      "docker/clawscan-runtime/tests/test_aig_mcp_audit_coverage.py": "02f3dee8c0d1304e9d1d72b8819b25a0b5236afae8cc4098abd5c030c526cc5e"
+      "docker/clawscan-runtime/tests/test_aig_mcp_audit_coverage.py": "ca330f4bb8933b5d3d0d38ad3ae86db1bfad954de70e54cc6c637df065f6abb8"
     }
   },
   "worker": {
