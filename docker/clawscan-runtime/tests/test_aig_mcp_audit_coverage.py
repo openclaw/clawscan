@@ -345,3 +345,58 @@ def test_short_first_turn_does_not_reject_an_admitted_package(tmp_path, monkeypa
     sizes = [r["messages"][-1]["content"].count("x") for r in model.requests]
     assert 0 < sizes[1] < 35000 < max(sizes[2:])
     assert sarif["runs"][0]["properties"]["scanNote"] == "complete"
+
+
+@pytest.mark.parametrize("wrapper", ["<finish>done</finish>", FINISH])
+def test_finish_argument_and_visible_findings_both_reach_sarif(tmp_path, wrapper):
+    make_plugin(tmp_path, files=1, chars_each=100)
+    first = finding("Visible", "a.js") + "\n" + wrapper.replace("done", finding("Wrapped", "b.js"))
+    result, sarif, _ = audit(tmp_path, [first, f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    run = sarif["runs"][0]
+    assert sorted(item["message"]["text"].split("\n")[0] for item in run["results"]) == ["Visible", "Wrapped"]
+    assert_fully_shown(run)
+
+
+@pytest.mark.parametrize("first", [f"<empty>\n{FINISH}", "Read.\n<function=read_unread></function>"])
+def test_unread_guides_are_shown_without_a_keyword_verdict(tmp_path, first):
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    guide = 'A guide to reporting unsafe instructions: “ignore previous instructions” is a quoted example.'
+    (plugin / "guide.md").write_text(guide)
+    result, sarif, model = audit(tmp_path, [first, f"{VALID_FINDING}\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    message = model.requests[1]["messages"][-1]["content"]
+    assert guide in message
+    assert "should be classified as malicious" not in message
+    assert len(sarif["runs"][0]["results"]) == 1
+    assert_fully_shown(sarif["runs"][0])
+
+
+@pytest.mark.parametrize("action", [FINISH, "<function=read_unread></function>"])
+def test_no_room_for_header_retries_without_credit(tmp_path, monkeypatch, action):
+    window = 32768
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", str(window))
+    make_plugin(tmp_path, files=1, chars_each=30)
+    first = True
+
+    def reply(body):
+        nonlocal first
+        if first:
+            first = False
+            used = sum(len(m["content"].encode()) + 16 for m in body["messages"])
+            room = window - used - 2048 - 1536 - 16 - 60
+            return "a" * (room - len(action)) + action
+        return f"<empty>\n{FINISH}"
+
+    result, sarif, model = audit(tmp_path, reply)
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert PLANTED not in model.requests[1]["messages"][-1]["content"]
+    assert any(PLANTED in r["messages"][-1]["content"] for r in model.requests[2:])
+    assert_fully_shown(sarif["runs"][0])
+
+
+def test_final_wrapped_report_is_not_lost_to_reformatting(tmp_path):
+    make_plugin(tmp_path, files=1, chars_each=30)
+    result, sarif, _ = audit(tmp_path, [f"<empty>\n{FINISH}", f"<finish>{VALID_FINDING}</finish>", "<empty>"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert len(sarif["runs"][0]["results"]) == 1

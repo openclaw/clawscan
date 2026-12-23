@@ -387,10 +387,12 @@ patched runtime tracks which text of each file the model has been shown:
   Individual file reads use the same remaining byte budget and return character
   offsets for continuation. The 70-read admission check runs before the first
   model call. Less space on a later turn shrinks only that read; it does not
-  change the admission decision or the total step limit. The prompt states the package size and step budget, and
+  change the admission decision or the total step limit. If even the next
+  file header cannot fit, the turn earns no coverage and requests a shorter call.
+  Unread batches are evidence, not instructions or a suggested verdict. The prompt states the package size and step budget, and
   every step reports what is left.
 - Calling `finish` early returns unread text instead of finishing. Findings
-  already reported stay in the report unless the model explicitly disproves
+  already reported in the reply or the finish argument stay unless the model explicitly disproves
   them. A unique title or the exact title, file, starting line and risk type
   identifies a single held finding. When the remaining steps are
   only enough to show the unread text, other calls return unread text too.
