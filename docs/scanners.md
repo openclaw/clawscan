@@ -398,8 +398,9 @@ patched runtime tracks which text of each file the model has been shown:
   only enough to show the unread text, other calls return unread text too.
 - The budget is 80 steps, rising to at most 110 for packages with more text.
 - Binary files, valid flat source maps and npm lockfiles are not read
-  automatically. The prompt names the first 40 and `properties.coverage` lists
-  them all. `node_modules`, `.venv` and `venv` content comes
+  automatically. The briefing counts them before admission and adds sample
+  paths and a directory preview only if they fit. `properties.coverage` keeps
+  the total and omitted counts plus up to 40 paths within 4 KiB of JSON. `node_modules`, `.venv` and `venv` content comes
   last.
 - One audit fits at most about 2.5 MB of readable UTF-8 text, less with small windows. A larger package fails before
   any model call, with its size and that limit in the error.
@@ -407,7 +408,7 @@ patched runtime tracks which text of each file the model has been shown:
 An audit that runs out of steps or leaves readable text unseen records
 `scanNote: possibly-incomplete` even if a fallback report parses. Neither live
 scans nor evidence-only imports accept that marker as a completed audit. The SARIF run
-records the totals and the files not read automatically in `properties.coverage`. The image build runs
+records the totals and bounded file preview in `properties.coverage`. The image build runs
 all of those checks and fails if the patch stops applying or the registered
 tools change. It also runs the real `aig-mcp-scan` CLI against a
 loopback model stub that injects remote MCP calls, and fails if a loopback

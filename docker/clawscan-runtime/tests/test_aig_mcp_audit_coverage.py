@@ -445,3 +445,48 @@ def test_first_reply_can_leave_less_room_than_the_retry_prompt(tmp_path, monkeyp
     assert len(sarif["runs"][0]["results"]) == 1
     assert_fully_shown(sarif["runs"][0])
     assert all(sum(len(m["content"].encode()) + 16 for m in req["messages"]) <= window - 2048 for req in model.requests)
+
+
+def test_optional_asset_previews_fit_the_first_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", "32768")
+    plugin = make_plugin(tmp_path, files=1, chars_each=30)
+    folder = plugin / ("images" * 28)
+    folder.mkdir()
+    for i in range(40):
+        (folder / f"icon{i}.png").write_bytes(b"png\0")
+    result, sarif, model = audit(tmp_path, [f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1200:]
+    assert "40" in model.requests[0]["messages"][-1]["content"]
+    assert_fully_shown(sarif["runs"][0])
+
+
+def test_saved_inventory_is_bounded_and_reports_omissions(tmp_path):
+    from mcp_scan.utils.audit_coverage import AuditCoverage
+
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    folder = plugin / ("assets" * 32) / ("icons" * 35)
+    folder.mkdir(parents=True)
+    for i in range(3000):
+        (folder / f"icon{i}.png").write_bytes(b"png\0")
+    summary = AuditCoverage(str(plugin)).summary()
+    assert len(json.dumps(summary)) < 8192
+    assert summary["filesNotShownCount"] == 3000
+    assert summary["filesNotShownOmitted"] + len(summary["filesNotShownAutomatically"]) == 3000
+    assert summary["filesNotShownAutomatically"]
+
+
+@pytest.mark.parametrize("located", [True, False])
+def test_merge_uses_parsed_locations_or_exact_unlocated_blocks(tmp_path, located):
+    make_plugin(tmp_path, files=1, chars_each=30)
+    first = finding("A", "a.js")
+    if located:
+        repeated = first.replace("<line_start>1<", "<line_start>01<")
+        distinct = finding("A", "a.js", 2)
+    else:
+        first = re.sub(r"<file>.*?</line_end>", "", first)
+        repeated = first
+        distinct = first.replace("Reads stored", "Separately reads stored")
+    report = first + "\n<finish>" + repeated + distinct + "</finish>"
+    result, sarif, _ = audit(tmp_path, [report, f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert len(sarif["runs"][0]["results"]) == 2
