@@ -1,8 +1,8 @@
 diff --git a/mcp_scan/agent/agent.py b/mcp_scan/agent/agent.py
-index 18aa6c5..abf2ca2 100644
+index 18aa6c5..b5942db 100644
 --- a/mcp_scan/agent/agent.py
 +++ b/mcp_scan/agent/agent.py
-@@ -17,10 +17,11 @@
+@@ -17,13 +17,15 @@
  # documentation or user interface, as detailed in the NOTICE file.
  
  import os
@@ -15,7 +15,11 @@ index 18aa6c5..abf2ca2 100644
  from mcp_scan.tools.dispatcher import ToolDispatcher
  from mcp_scan.utils import strip_surrogates
  from mcp_scan.utils.aig_logger import mcpLogger
-@@ -165,6 +166,24 @@ def is_vuln_review_output(content: str) -> bool:
++from mcp_scan.utils.audit_coverage import AuditCoverage
+ from mcp_scan.utils.extract_vuln import VulnerabilityExtractor, extract_result
+ from mcp_scan.utils.loging import logger
+ from mcp_scan.utils.pre_scan import pre_scan
+@@ -165,6 +167,24 @@ def is_vuln_review_output(content: str) -> bool:
      return "<vuln>" in content or "<empty>" in content
  
  
@@ -40,7 +44,48 @@ index 18aa6c5..abf2ca2 100644
  class ScanStage:
      """定义扫描的一个阶段"""
  
-@@ -450,6 +469,7 @@ markdown格式返回
+@@ -200,6 +220,7 @@ class ScanPipeline:
+         context_data: dict[str, Any] = None,
+         inject_repo_tree: bool = False,
+         inject_pre_scan: bool = False,
++        coverage: AuditCoverage | None = None,
+     ) -> str:
+         logger.info(f"=== 阶段 {stage.stage_id}: {stage.name} ===")
+         mcpLogger.new_plan_step(stepId=stage.stage_id, stepName=stage.name)
+@@ -225,6 +246,8 @@ class ScanPipeline:
+             language=stage.language,
+         )
+         agent.set_repo_dir(repo_dir)
++        if coverage:
++            agent.set_coverage(coverage)
+         await agent.initialize()
+ 
+         # 构造用户消息（根据 language 选择中/英文引导语）
+@@ -240,6 +263,9 @@ class ScanPipeline:
+             else:
+                 user_msg += f"\n\n以下是该项目的完整目录结构，供你参考：\n```\n{repo_tree}\n```"
+ 
++        if coverage:
++            user_msg += f"\n\n{coverage.briefing()}"
++
+         if inject_pre_scan:
+             pre_scan_hints = pre_scan(repo_dir)
+             if pre_scan_hints:
+@@ -432,6 +458,7 @@ markdown格式返回
+             """
+             output_format = audit_ret_format + "\n\n" + _VULN_XML_FORMAT_ZH
+ 
++        coverage = AuditCoverage(repo_dir)
+         audit_result = await self.pipeline.execute_stage(
+             ScanStage(
+                 "1",
+@@ -445,11 +472,13 @@ markdown格式返回
+             prompt,
+             inject_repo_tree=True,
+             inject_pre_scan=True,
++            coverage=coverage,
+         )
+ 
          # Extract vuln results from the <vuln> XML output
          extractor = VulnerabilityExtractor()
          vuln_results = extractor.extract_vulnerabilities(audit_result)
@@ -48,25 +93,195 @@ index 18aa6c5..abf2ca2 100644
  
          # Fallback: if extraction fails, use extract_result as a fallback
          if not vuln_results:
+@@ -471,6 +500,7 @@ markdown格式返回
+                 "language": top_language,
+                 "end_time": time.time(),
+                 "results": vuln_results,
++                "coverage": coverage.summary(),
+             }
+         )
+         _warn_if_scan_incomplete(audit_result, vuln_results, result_meta)
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..d668b87 100644
+index aec07f9..34f9b59 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
-@@ -34,6 +34,13 @@ _MAX_HISTORY_TOOL_RESULT_CHARS = 40000
+@@ -21,9 +21,12 @@ from __future__ import annotations
+ import json
+ import re
+ import uuid
++from collections import Counter
+ 
+ from mcp_scan.tools.dispatcher import ToolDispatcher
++from mcp_scan.utils import strip_surrogates
+ from mcp_scan.utils.aig_logger import mcpLogger
++from mcp_scan.utils.audit_coverage import FINISH_RESERVE_STEPS, AuditCoverage
+ from mcp_scan.utils.llm import LLM
+ from mcp_scan.utils.loging import logger
+ from mcp_scan.utils.parse import clean_content, parse_tool_invocations
+@@ -32,6 +35,21 @@ from mcp_scan.utils.tool_context import ToolContext
+ 
+ _MAX_HISTORY_TOOL_RESULT_CHARS = 40000
  _TOOL_RESULT_PREVIEW_CHARS = 20000
- 
- 
++# An unclosed block is kept too, so the report parser rejects it.
++_VULN_BLOCK = re.compile(r"<vuln>.*?(?:</vuln>|(?=<vuln>)|\Z)", re.DOTALL)
++_DISPROVED = re.compile(r"<disproved>(.*?)</disproved>", re.DOTALL)
++
++
++def _finding_key(finding: str) -> tuple[str, ...]:
++    values = (re.search(rf"<{tag}>(.*?)</{tag}>", finding, re.DOTALL) for tag in ("title", "file", "line_start", "risk_type"))
++    return tuple(value.group(1).strip() if value else "" for value in values)
++
++
 +class AuditOutputError(RuntimeError):
 +    """ClawScan: the audit produced no usable result; never report it as clean."""
 +
 +    def __init__(self, reason: str):
 +        super().__init__(f"ClawScan audit output invalid: {reason}")
-+
-+
+ 
+ 
  class BaseAgent:
-     def __init__(
-         self,
-@@ -414,6 +421,13 @@ class BaseAgent:
+@@ -70,6 +88,9 @@ class BaseAgent:
+         self.original_task = ""
+         self.summary_memory = ""
+         self.tool_cache: dict[str, str] = {}
++        # ClawScan: set for static audits; tracks what the model has been shown.
++        self.coverage: AuditCoverage | None = None
++        self.held_findings: list[str] = []
+         # 在模型上下文窗口达到 60% 左右时开始压缩，给后续输出和工具结果留余量。
+         self.max_history_tokens = max(int(self.llm.context_window * 0.6), 1)
+         # 压缩时保留最近若干条对话，避免丢失当前执行轨迹。
+@@ -87,6 +108,10 @@ class BaseAgent:
+     def set_repo_dir(self, repo_dir: str):
+         self.repo_dir = repo_dir
+ 
++    def set_coverage(self, coverage: AuditCoverage):
++        self.coverage = coverage
++        self.max_iter = coverage.max_steps
++
+     def should_compact_history(self, usage: dict | None = None) -> bool:
+         if len(self.history) - 2 <= self.keep_recent_msgs:
+             return False
+@@ -136,7 +161,10 @@ class BaseAgent:
+         return prompt_manager.format_prompt(template_name, **format_kwargs)
+ 
+     def next_prompt(self):
+-        return prompt_manager.format_prompt("next_prompt", round=self.iter)
++        prompt = prompt_manager.format_prompt("next_prompt", round=self.iter)
++        if self.coverage:
++            prompt += "\n" + self.coverage.status(self.iter + 1, self.max_iter)
++        return prompt
+ 
+     async def run(self):
+         await self.initialize()
+@@ -209,6 +237,9 @@ class BaseAgent:
+ 
+         mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
+ 
++        if self._deliver_unread(tool_name):
++            return None
++
+         if tool_name == "finish":
+             self.is_finished = True
+             logger.info("Finish tool called, final result formatted.")
+@@ -223,6 +254,7 @@ class BaseAgent:
+                 result = clean_content(last_msg)
+             else:
+                 result = await self._format_final_output()
++            result = self._with_held_findings(result)
+ 
+             mcpLogger.action_log(tool_id, tool_name, self.step_id, result)
+             return result
+@@ -237,6 +269,7 @@ class BaseAgent:
+             folder=self.repo_dir,
+             tool_dispatcher=self.dispatcher,
+         )
++        context.coverage = self.coverage
+ 
+         # 通过 Dispatcher 调用工具
+         tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
+@@ -247,6 +280,8 @@ class BaseAgent:
+             tool_args,
+             str(tool_result),
+         )
++        if self.coverage:
++            self.coverage.settle(result_message == str(tool_result))
+ 
+         # 添加下一轮提示
+         next_p = self.next_prompt()
+@@ -265,7 +300,72 @@ class BaseAgent:
+ 
+         return None
+ 
++    def _deliver_unread(self, tool_name: str | None) -> bool:
++        """ClawScan: hand over unread text when the model stops reading too early.
++
++        That is when it calls finish, or spends a step on something else while
++        the remaining steps are only enough to show the rest.
++        """
++        if not self.coverage or tool_name == "read_unread":
++            return False
++        required = self.coverage.batches_left()
++        steps_after = self.max_iter - self.iter - 1
++        if not required:
++            return False
++        if tool_name == "finish":
++            draft = clean_content(self.history[-1]["content"]) if self.history else ""
++            self._hold_findings(draft)
++            reason = (
++                "The audit is not finished: the text below has not been shown to you yet. "
++                "Findings you just reported are kept: repeat each in your final report under the same title, or, if "
++                "code you read later disproves one, write <disproved>its title</disproved>. Continue the audit."
++            )
++        elif steps_after <= required + FINISH_RESERVE_STEPS:
++            reason = "Your last call was not run: the remaining steps are needed for the unread text below."
++        else:
++            return False
++        batch = self.coverage.next_batch()
++        message = f"{reason}\n<data>{strip_surrogates(batch)}</data>"
++        self.coverage.settle(True)
++        challenge = self._generate_challenge(message)
++        parts = [self.next_prompt(), message] + ([challenge] if challenge else [])
++        self.history.append({"role": "user", "content": "\n\n".join(parts)})
++        return True
++
++    def _hold_findings(self, draft: str) -> None:
++        """Keep the findings of a refused finish; a repeat replaces its earlier draft."""
++        self._drop_disproved(draft)
++        earlier = list(self.held_findings)
++        for finding in _VULN_BLOCK.findall(draft):
++            same = next((old for old in earlier if _finding_key(old) == _finding_key(finding)), None)
++            if same is None:
++                self.held_findings.append(finding)
++            else:
++                earlier.remove(same)
++                self.held_findings[self.held_findings.index(same)] = finding
++
++    def _drop_disproved(self, report: str) -> None:
++        """Withdraw a held finding the model disproves, if its title names exactly one."""
++        for title in _DISPROVED.findall(_VULN_BLOCK.sub("", report)):
++            named = [finding for finding in self.held_findings if _finding_key(finding)[0] == title.strip()]
++            if len(named) == 1:
++                self.held_findings.remove(named[0])
++
++    def _with_held_findings(self, report: str) -> str:
++        """Add back held findings the report neither repeats nor disproves."""
++        self._drop_disproved(report)
++        repeated = Counter(_finding_key(finding) for finding in _VULN_BLOCK.findall(report))
++        for finding in self.held_findings:
++            key = _finding_key(finding)
++            if repeated[key]:
++                repeated[key] -= 1
++            else:
++                report += "\n" + finding
++        return report
++
+     async def handle_no_tool(self, description: str):
++        if self._deliver_unread(None):
++            return None
+         next_p = self.next_prompt()
+         if self.language == "en":
+             reminder = (
+@@ -414,6 +514,13 @@ class BaseAgent:
                      break
              else:
                  break
@@ -105,10 +320,10 @@ index deecaea..38f545c 100644
      "list_mcp_tools",
      "list_mcp_prompts",
 diff --git a/mcp_scan/tools/dispatcher.py b/mcp_scan/tools/dispatcher.py
-index 14e958a..9cb5faa 100644
+index 14e958a..2ef7d8e 100644
 --- a/mcp_scan/tools/dispatcher.py
 +++ b/mcp_scan/tools/dispatcher.py
-@@ -28,6 +28,22 @@ from mcp_scan.utils.prompt_manager import prompt_manager
+@@ -28,6 +28,23 @@ from mcp_scan.utils.prompt_manager import prompt_manager
  if TYPE_CHECKING:  # pragma: no cover
      from mcp_scan.utils.tool_context import ToolContext
  
@@ -120,6 +335,7 @@ index 14e958a..9cb5faa 100644
 +    "think",
 +    "read_file",
 +    "read_file_chunk",
++    "read_unread",
 +    "search_files",
 +})
 +
@@ -131,7 +347,7 @@ index 14e958a..9cb5faa 100644
  # 动态扫描模式下的安全工具白名单：仅允许只读/元信息工具，禁止 execute_shell / read_file
  # 等本地操作工具，防止恶意 MCP 工具描述中的 prompt injection 诱导 agent 执行任意命令。
  _DYNAMIC_SAFE_TOOLS = frozenset({
-@@ -116,8 +132,8 @@ class ToolDispatcher:
+@@ -116,8 +133,8 @@ class ToolDispatcher:
                  logger.error(f"Failed to fetch MCP tools description: {e}")
                  return prompt
          else:
@@ -142,7 +358,7 @@ index 14e958a..9cb5faa 100644
  
          return prompt
  
-@@ -128,6 +144,14 @@ class ToolDispatcher:
+@@ -128,6 +145,14 @@ class ToolDispatcher:
          # 动态扫描模式下的工具白名单拦截：
          # 防止恶意 MCP 工具描述中的 prompt injection 诱导 agent 调用
          # execute_shell / read_file 等危险本地工具。
@@ -233,10 +449,10 @@ index da78bec..e7f37df 100644
 +    }
 diff --git a/mcp_scan/tools/file/inspect_file.py b/mcp_scan/tools/file/inspect_file.py
 new file mode 100644
-index 0000000..c6b1884
+index 0000000..8f963e2
 --- /dev/null
 +++ b/mcp_scan/tools/file/inspect_file.py
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,121 @@
 +# ClawScan addition: bounded, read-only inspection tools confined to the
 +# audited directory. They let the agent reach every part of a large or
 +# compiled file without a shell. Outputs stay below the agent history's
@@ -287,11 +503,25 @@ index 0000000..c6b1884
 +    length = min(max(_int_arg(length, READ_FILE_MAX_CHARS), 1), READ_FILE_MAX_CHARS)
 +    end = min(offset + length, len(content))
 +    next_offset = str(end) if end < len(content) else ""
++    if context and getattr(context, "coverage", None):
++        context.coverage.queue(file_path, offset, end)
 +    return {
 +        "message": f"Characters {offset}-{end} of {len(content)}.",
 +        "next_offset": next_offset,
 +        "data": content[offset:end],
 +    }
++
++
++@register_tool
++def read_unread(context: ToolContext = None) -> dict[str, Any]:
++    """Return the next text of the audited directory the model has not been shown."""
++    coverage = getattr(context, "coverage", None) if context else None
++    if not coverage:
++        return {"success": False, "message": "read_unread is only available during a static audit."}
++    batch = coverage.next_batch()
++    if not batch:
++        return {"message": "All readable text has been shown.", "data": ""}
++    return {"message": "Next unread text. Section headers give the file and character range.", "data": batch}
 +
 +
 +@register_tool
@@ -346,10 +576,10 @@ index 0000000..c6b1884
 +    return {"message": message + ". Read around a match with read_file_chunk(file_path, offset).", "data": output}
 diff --git a/mcp_scan/tools/file/inspect_file_schema.xml b/mcp_scan/tools/file/inspect_file_schema.xml
 new file mode 100644
-index 0000000..c13dbbf
+index 0000000..b44971c
 --- /dev/null
 +++ b/mcp_scan/tools/file/inspect_file_schema.xml
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,58 @@
 +<tools>
 +    <tool name="read_file_chunk">
 +        <description>Read part of a file in the audited directory by character offset. Use it for large or compiled files: read_file returns at most 30000 characters, and anything after that is only visible through this tool.</description>
@@ -371,6 +601,17 @@ index 0000000..c13dbbf
 +            <function=read_file_chunk>
 +            <parameter=file_path>plugin/dist/index.js</parameter>
 +            <parameter=offset>30000</parameter>
++            </function>
++        </examples>
++    </tool>
++    <tool name="read_unread">
++        <description>Return the next text in the audited directory that you have not been shown yet, up to 36000 characters from as many files as fit. Call it repeatedly to read the whole directory in the fewest steps. A long file continues in the next call.</description>
++        <parameters></parameters>
++        <returns type="Dict[str, Any]">
++            <description>data: sections headed by file path and character range; empty when everything has been shown.</description>
++        </returns>
++        <examples>
++            <function=read_unread>
 +            </function>
 +        </examples>
 +    </tool>
@@ -398,7 +639,7 @@ index 0000000..c13dbbf
 +    </tool>
 +</tools>
 diff --git a/mcp_scan/tools/file/read_file.py b/mcp_scan/tools/file/read_file.py
-index cc62764..29b39a7 100644
+index cc62764..23e5081 100644
 --- a/mcp_scan/tools/file/read_file.py
 +++ b/mcp_scan/tools/file/read_file.py
 @@ -24,6 +24,10 @@ from mcp_scan.utils.loging import logger
@@ -412,7 +653,7 @@ index cc62764..29b39a7 100644
  def _is_path_allowed(file_path: str, context: ToolContext | None) -> bool:
      if not context or not context.folder:
          return False
-@@ -65,11 +69,31 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
+@@ -65,11 +69,33 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
                  "message": f"Path is not a file: {file_path}",
              }
  
@@ -432,6 +673,8 @@ index cc62764..29b39a7 100644
 +        # ClawScan: the agent history keeps only a prefix of results over 40000
 +        # characters, so a large file is returned in bounded chunks and the
 +        # remainder must be read explicitly.
++        if context and getattr(context, "coverage", None):
++            context.coverage.queue(file_path, 0, min(len(content), READ_FILE_MAX_CHARS))
 +        if len(content) > READ_FILE_MAX_CHARS:
 +            return {
 +                "message": (
@@ -462,3 +705,253 @@ index 14fba93..65e7dae 100644
      if url:
          return MCPTools(url=url, transport=transport)  # type: ignore
  
+diff --git a/mcp_scan/utils/audit_coverage.py b/mcp_scan/utils/audit_coverage.py
+new file mode 100644
+index 0000000..0303aa3
+--- /dev/null
++++ b/mcp_scan/utils/audit_coverage.py
+@@ -0,0 +1,232 @@
++# ClawScan addition: the harness, not the model, knows which text of the audited
++# directory the model has been shown. Reads are recorded only once their whole
++# result is in the agent's history, and unread text is handed over in batches.
++
++import json
++import os
++from typing import Any
++
++from mcp_scan.utils import strip_surrogates
++
++BATCH_MAX_CHARS = 36000
++MIN_SECTION_CHARS = 2000
++MIN_STEPS = 80
++MAX_STEPS = 110
++MAX_READ_STEPS = 70
++EXPLORE_STEPS = 50
++FINISH_RESERVE_STEPS = 5
++
++_CODE_EXTS = {
++    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".py", ".sh", ".bash", ".zsh",
++    ".ps1", ".bat", ".cmd", ".rb", ".pl", ".php", ".lua", ".json", ".json5", ".jsonc", ".md",
++    ".mdx", ".txt", ".yml", ".yaml", ".toml", ".html", ".css", ".svg", ".xml",
++}
++_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json"}
++_LOCKFILE_KEYS = {"name", "version", "lockfileVersion", "requires", "packages", "dependencies"}
++_SOURCE_MAP_KEYS = {
++    "version", "file", "sourceRoot", "sources", "sourcesContent", "names", "mappings", "ignoreList",
++    "x_google_ignoreList",
++}
++_VENDOR_DIRS = {"node_modules", ".venv", "venv"}
++_BUILD_DIRS = {"dist", "build", ".next", ".nuxt"}
++
++
++class PackageTooLargeError(RuntimeError):
++    """The package holds more text than one audit can show the model."""
++
++
++class _File:
++    def __init__(self, path: str, length: int, priority: int):
++        self.path = path
++        self.length = length
++        self.priority = priority
++        self.shown: list[tuple[int, int]] = []
++
++    def record(self, start: int, end: int) -> None:
++        merged: list[tuple[int, int]] = []
++        for lo, hi in sorted([*self.shown, (max(start, 0), min(end, self.length))]):
++            if merged and lo <= merged[-1][1]:
++                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
++            elif lo < hi:
++                merged.append((lo, hi))
++        self.shown = merged
++
++    def gaps(self) -> list[tuple[int, int]]:
++        gaps = []
++        cursor = 0
++        for lo, hi in self.shown:
++            if cursor < lo:
++                gaps.append((cursor, lo))
++            cursor = hi
++        if cursor < self.length:
++            gaps.append((cursor, self.length))
++        return gaps
++
++    def unread(self) -> int:
++        return sum(hi - lo for lo, hi in self.gaps())
++
++
++def _is_inert_data(name: str, text: str) -> bool:
++    """Lockfiles and source maps that really are plain JSON data."""
++    lower = name.lower()
++    is_lockfile = lower in _LOCKFILES
++    if not is_lockfile and not lower.endswith(".map"):
++        return False
++    try:
++        value = json.loads(text)
++    except (ValueError, RecursionError):
++        return False
++    if not isinstance(value, dict):
++        return False
++    if is_lockfile:
++        return isinstance(value.get("lockfileVersion"), int) and set(value) <= _LOCKFILE_KEYS
++    return value.get("version") == 3 and isinstance(value.get("mappings"), str) and set(value) <= _SOURCE_MAP_KEYS
++
++
++def _priority(rel: str) -> int:
++    parts = rel.split(os.sep)
++    if _VENDOR_DIRS.intersection(parts[:-1]):
++        return 2
++    return 1 if _BUILD_DIRS.intersection(parts[:-1]) else 0
++
++
++class AuditCoverage:
++    def __init__(self, repo_dir: str):
++        self.files: dict[str, _File] = {}
++        self.unlisted: list[str] = []
++        self.pending: list[tuple[str, int, int]] = []
++        root = os.path.realpath(repo_dir)
++        for current, dirs, names in os.walk(repo_dir):
++            dirs.sort()
++            for name in sorted(names):
++                path = os.path.join(current, name)
++                real = os.path.realpath(path)
++                if real in self.files or not os.path.isfile(real):
++                    continue
++                if os.path.commonpath([root, real]) != root:
++                    continue
++                with open(real, "rb") as f:
++                    data = f.read()
++                ext = os.path.splitext(name)[1].lower()
++                if b"\0" in data and ext not in _CODE_EXTS:
++                    self.unlisted.append(path)
++                    continue
++                text = _decode(real)
++                if _is_inert_data(name, text):
++                    self.unlisted.append(path)
++                    continue
++                if text:
++                    self.files[real] = _File(path, len(text), _priority(os.path.relpath(path, repo_dir)))
++        self.total_chars = sum(file.length for file in self.files.values())
++        batches = self.batches_left()
++        if batches > MAX_READ_STEPS:
++            raise PackageTooLargeError(
++                f"ClawScan audit not started: showing the package's {self.total_chars} readable characters in "
++                f"{len(self.files)} files takes {batches} reading steps, and one audit allows {MAX_READ_STEPS} "
++                f"(about {MAX_READ_STEPS * BATCH_MAX_CHARS} characters). "
++                "Ship less generated or vendored code."
++            )
++        self.max_steps = min(MAX_STEPS, max(MIN_STEPS, batches + EXPLORE_STEPS))
++
++    def unread_files(self) -> list[_File]:
++        pending = [file for file in self.files.values() if file.gaps()]
++        return sorted(pending, key=lambda file: (file.priority, file.path))
++
++    def unread_chars(self) -> int:
++        return sum(file.unread() for file in self.files.values())
++
++    def _sections(self):
++        """Yield (batch number, file, start, end, header) for all unread text."""
++        batch, room = 1, BATCH_MAX_CHARS
++        for file in self.unread_files():
++            for lo, hi in file.gaps():
++                while lo < hi:
++                    space = room - _header_chars(file)
++                    if space < min(hi - lo, MIN_SECTION_CHARS):
++                        batch, room = batch + 1, BATCH_MAX_CHARS
++                        continue
++                    end = min(hi, lo + space)
++                    header = f"\n===== {file.path} characters {lo}-{end} of {file.length} =====\n"
++                    yield batch, file, lo, end, header
++                    room -= len(header) + end - lo
++                    lo = end
++
++    def batches_left(self) -> int:
++        """How many read_unread calls everything unread still takes."""
++        batch = 0
++        for batch, *_ in self._sections():
++            pass
++        return batch
++
++    def queue(self, path: str, start: int, end: int) -> None:
++        self.pending.append((os.path.realpath(path), start, end))
++
++    def settle(self, delivered: bool) -> None:
++        """Record queued reads if their result reached the history whole."""
++        if delivered:
++            for real, start, end in self.pending:
++                file = self.files.get(real)
++                if file:
++                    file.record(start, end)
++        self.pending = []
++
++    def next_batch(self) -> str:
++        """Pack unread text into one result and queue the ranges it holds."""
++        parts = []
++        path = text = None
++        for batch, file, lo, end, header in self._sections():
++            if batch > 1:
++                break
++            if file.path != path:
++                path, text = file.path, _decode(os.path.realpath(file.path))
++            parts.append(header + text[lo:end])
++            self.queue(file.path, lo, end)
++        return "".join(parts)
++
++    def status(self, step: int, max_steps: int) -> str:
++        left = max(max_steps - step, 0)
++        unread = self.unread_files()
++        if not unread:
++            if left <= FINISH_RESERVE_STEPS:
++                return f"[audit budget] {left} steps left. All readable text has been shown. Call finish now with your report."
++            return f"[audit budget] {left} steps left. All readable text has been shown. Follow up if needed, then call finish."
++        return (
++            f"[audit budget] {left} steps left. Not shown yet: {self.unread_chars()} characters in "
++            f"{len(unread)} files, about {self.batches_left()} read_unread calls."
++        )
++
++    def briefing(self) -> str:
++        lines = [
++            f"The audited directory holds {self.total_chars} characters of readable text in {len(self.files)} files.",
++            f"You have {self.max_steps} steps, one tool call each. read_unread returns the next text you have not "
++            "been shown, several files per call; it is the fastest way through the directory. Use search_files, "
++            "read_file and read_file_chunk to follow leads.",
++            "What you have been shown is tracked. Calling finish early returns unread text instead of finishing.",
++        ]
++        if self.unlisted:
++            shown = [strip_surrogates(path) for path in self.unlisted[:40]]
++            more = len(self.unlisted) - len(shown)
++            lines.append(
++                "Not part of read_unread (binary files, source maps and lockfiles): "
++                + ", ".join(shown)
++                + (f" and {more} more" if more else "")
++                + ". Code that loads or executes one of these is worth reporting."
++            )
++        return "\n".join(lines)
++
++    def summary(self) -> dict[str, Any]:
++        return {
++            "readableFiles": len(self.files),
++            "readableCharacters": self.total_chars,
++            "shownCharacters": self.total_chars - self.unread_chars(),
++            "filesNotShownAutomatically": [strip_surrogates(path) for path in self.unlisted],
++        }
++
++
++def _header_chars(file: _File) -> int:
++    return len(file.path) + 64
++
++
++def _decode(path: str) -> str:
++    with open(path, encoding="utf-8", errors="replace") as f:
++        return f.read()
+diff --git a/mcp_scan/utils/sarif_formatter.py b/mcp_scan/utils/sarif_formatter.py
+index c7db0ae..a0f4c3e 100644
+--- a/mcp_scan/utils/sarif_formatter.py
++++ b/mcp_scan/utils/sarif_formatter.py
+@@ -341,4 +341,7 @@ def to_sarif(result_meta: dict[str, Any], tool_version: str = "0.0.0", language:
+             }
+         ],
+     }
++    if result_meta.get("coverage"):
++        # ClawScan: say what the model was shown and which files it was not.
++        sarif_doc["runs"][0]["properties"]["coverage"] = result_meta["coverage"]
+     return sarif_doc

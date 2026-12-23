@@ -84,13 +84,16 @@ The runtime also installs Tencent's `aig-mcp-scan` 0.2.0 from PyPI
 (`AIG_MCP_SCAN_VERSION`) in its own `uv tool` environment for the plugin-only
 `aig-mcp` scanner. Static audits read untrusted plugin code, so
 `patches/aig-mcp-static-tools.patch` never registers the shell tool, allows
-only `read_file`, `read_file_chunk`, `search_files`, `think` and `finish`
+only `read_file`, `read_file_chunk`, `read_unread`, `search_files`, `think` and `finish`
 (matched case-insensitively, as upstream resolves names), refuses model-chosen
 MCP destinations, and adds the bounded chunk and search tools so files past
-upstream's history truncation stay model-visible. It also makes an unusable final
+upstream's history truncation stay model-visible. It tracks which text the model
+was shown and hands over the rest before the audit may finish; see
+[scanners](scanners.md#plugin-code-audit-with-aig-mcp). It also makes an unusable final
 report (no format attempt matched, or unparseable finding blocks) an execution
-error instead of a clean SARIF report. `tests/test_aig_mcp_static_tools.py`
-and `tests/test_aig_mcp_entry_network.py` run in the build. The second drives
+error instead of a clean SARIF report. `tests/test_aig_mcp_static_tools.py`,
+`tests/test_aig_mcp_entry_network.py` and `tests/test_aig_mcp_audit_coverage.py`
+run in the build. The last covers slow and early-stopping models. The second drives
 the real CLI with a loopback model stub that injects remote MCP calls and fails
 if a loopback canary sees any connection. The scanner uses Chat Completions
 without a reasoning-effort or service-tier control and receives the model and

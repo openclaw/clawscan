@@ -372,9 +372,31 @@ read confined to the audited directory. Upstream keeps only a 20,000-character p
 result over 40,000 characters in the model's history, so the patch also caps
 `read_file` at 30,000 characters with an explicit continuation and adds
 `read_file_chunk` (character-offset reads) and `search_files` (bounded literal
-search) so the rest of a large or compiled file is visible to the model. The
-image build runs those checks and fails if the patch stops applying or the
-registered tools change. It also runs the real `aig-mcp-scan` CLI against a
+search) so the rest of a large or compiled file is visible to the model.
+
+Upstream also stops after a fixed 80 steps with one tool call each, and leaves
+it to the model to remember what it has read, so an audit of a larger package
+could run out of steps with files unread, or finish without opening them. The
+patched runtime tracks which text of each file the model has been shown:
+
+- `read_unread` returns the next unshown text, up to 36,000 characters from as
+  many files as fit. The prompt states the package size and step budget, and
+  every step reports what is left.
+- Calling `finish` early returns unread text instead of finishing. Findings
+  already reported stay in the report unless the model explicitly disproves them. When the remaining steps are
+  only enough to show the unread text, other calls return unread text too.
+- The budget is 80 steps, rising to at most 110 for packages with more text.
+- Binary files, valid flat source maps and npm lockfiles are not read
+  automatically. The prompt names the first 40 and `properties.coverage` lists
+  them all. `node_modules`, `.venv` and `venv` content comes
+  last.
+- One audit can show about 2.5 million characters. A larger package fails before
+  any model call, with its size and that limit in the error.
+
+An audit that runs out of steps with text unread still fails. The SARIF run
+records the totals and the files not read automatically in `properties.coverage`. The image build runs
+all of those checks and fails if the patch stops applying or the registered
+tools change. It also runs the real `aig-mcp-scan` CLI against a
 loopback model stub that injects remote MCP calls, and fails if a loopback
 canary (also set as the HTTP(S) proxy) receives any connection. The adapter therefore expects the Docker sandbox: with
 `--sandbox off` it fails unless `AIG_MCP_SCAN_ALLOW_HOST_EXEC=1` acknowledges a
@@ -397,7 +419,7 @@ upstream error and a bounded stderr tail, and the judge does not start:
 
 - a non-zero exit, or missing or invalid SARIF;
 - model calls that failed (`LLM chat failed after retries`, `LLM chat error,
-  retry 5 times`) or an exhausted iteration budget (`Max iterations (80)
+  retry 5 times`) or an exhausted iteration budget (`Max iterations (<n>)
   reached`), logged as WARNING or ERROR records on stderr. INFO records and
   continuation lines that merely quote these words (a model report, a file
   name) do not count;

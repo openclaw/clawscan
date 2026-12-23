@@ -15,7 +15,7 @@ import pytest
 
 # Every tool a static audit offers once the patch applies. A version bump that
 # changes the registered tools fails here until the change is reviewed.
-STATIC_TOOLS = {"finish", "read_file", "read_file_chunk", "search_files", "think"}
+STATIC_TOOLS = {"finish", "read_file", "read_file_chunk", "read_unread", "search_files", "think"}
 REGISTERED_TOOLS = STATIC_TOOLS | {"call_mcp_tool", "list_mcp_prompts", "list_mcp_resources", "list_mcp_tools"}
 TAIL_MARKER = "BUNDLE_TAIL_CODE_SENTINEL"
 

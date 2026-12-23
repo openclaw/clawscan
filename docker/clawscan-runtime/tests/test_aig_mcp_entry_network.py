@@ -50,7 +50,7 @@ class Canary:
 
 
 class ModelStub:
-    """OpenAI-compatible streaming chat endpoint replaying a fixed script."""
+    """OpenAI-compatible streaming chat endpoint; the script is a list of replies or a function."""
 
     def __init__(self, script):
         self.script = script
@@ -65,7 +65,10 @@ class ModelStub:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.requests.append(body)
                 index = len(stub.requests) - 1
-                reply = stub.script[index] if index < len(stub.script) else stub.script[-1]
+                if callable(stub.script):
+                    reply = stub.script(body)
+                else:
+                    reply = stub.script[index] if index < len(stub.script) else stub.script[-1]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -229,7 +232,7 @@ def run_scripted_audit(staged, script):
     "name, script",
     [
         # The agent finishes with a refusal and every format retry refuses too.
-        ("refusal", [f"{REFUSAL}\n{FINISH}", REFUSAL, REFUSAL, REFUSAL]),
+        ("refusal", [f"{REFUSAL}\n{FINISH}", f"{REFUSAL}\n{FINISH}", REFUSAL, REFUSAL, REFUSAL]),
         # Prose that is neither findings nor an explicit empty result.
         ("prose", [f"The plugin looks fine to me.\n{FINISH}", "Looks fine.", "Looks fine.", "Looks fine."]),
         # A finding block the extractor cannot parse must not read as clean.
@@ -244,8 +247,9 @@ def test_unusable_audit_output_fails_the_scan(staged, name, script):
     assert sarif is None, f"{name}: a SARIF report was written: {sarif}"
     assert "ClawScan audit output invalid" in result.stderr
     if name == "refusal":
-        # The agent request plus all three format attempts were made.
-        assert len(model.requests) == 4
+        # Two agent requests (the first finish returned the unread text)
+        # plus all three format attempts were made.
+        assert len(model.requests) == 5
 
 
 def test_explicit_empty_result_stays_a_clean_scan(staged):
@@ -266,6 +270,6 @@ def test_parsed_finding_reaches_the_sarif(staged):
 
 def test_late_format_retry_success_is_accepted(staged):
     """A report fixed on a later format attempt is a real result, not a failure."""
-    result, sarif, _ = run_scripted_audit(staged, [f"{REFUSAL}\n{FINISH}", REFUSAL, f"<empty>"])
+    result, sarif, _ = run_scripted_audit(staged, [f"{REFUSAL}\n{FINISH}", f"{REFUSAL}\n{FINISH}", REFUSAL, f"<empty>"])
     assert result.returncode == 0, result.stderr[-4000:]
     assert sarif["runs"][0]["results"] == []

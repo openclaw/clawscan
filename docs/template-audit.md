@@ -79,7 +79,8 @@ SARIF `level`, `message.text`,
 `locations[].physicalLocation` and upstream finding properties such as
 `description`, `severity` and optional `suggestion`. Reports also preserve upstream
 `partialFingerprints` and run metadata (`primaryLanguage`, `llm`, `startTime`,
-`endTime`). Do not restrict or rewrite upstream rule IDs. Preserve the raw JSON. Scores, finding severities
+`endTime`). The patched runtime adds `properties.coverage`, the amount of text the
+auditor was shown and the files it was not shown automatically. Do not restrict or rewrite upstream rule IDs. Preserve the raw JSON. Scores, finding severities
 and successful execution are **not** a benign/suspicious/malicious decision.
 ClawScan's existing severity-based prediction is benchmark-only; this profile
 adds no severity-to-malicious rule.
@@ -135,12 +136,16 @@ not re-enter an older Go CLI inside that image. The source contract is visible
 in ClawHub’s `scripts/security/prepublicationScannerSource.ts` and ClawScan’s
 `internal/runner/sandbox.go`.
 
-No scanner Python patch or runtime tool-version change is required by this
-implementation. The `docker/clawscan-runtime` tree is unchanged from the base
+No scanner Python patch or runtime tool-version change was required by the
+original profile. Its `docker/clawscan-runtime` tree was unchanged from the base
 (`ddfec1285eaf19beb3043e9e5ad043a0d274cb53`). A reviewed candidate host Go binary
 can therefore use the existing qualified immutable scanner runtime after the
 source/binary binding and actual runtime compatibility checks pass; the new
 profile alone does **not** require a scanner-image rebuild or publication.
+
+Coverage tracking and batched reads came later and live entirely in the patched
+scanner image. A new host binary with an older image keeps the fixed 80-step
+scanner; consumers must adopt a runtime image built from this patch to get them.
 
 Advancing ClawHub’s source pin and qualification allowlist still requires the
 reviewed candidate host installation, exact source/binary verification and
