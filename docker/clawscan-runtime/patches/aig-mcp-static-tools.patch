@@ -22,7 +22,7 @@ index 18aa6c5..6cad533 100644
 @@ -165,6 +167,24 @@ def is_vuln_review_output(content: str) -> bool:
      return "<vuln>" in content or "<empty>" in content
 
- 
+
 +def _require_parsed_audit(audit_result: str, vuln_results: list) -> None:
 +    """ClawScan: accept only an explicit empty result or fully parsed findings.
 +
@@ -97,7 +97,7 @@ index 18aa6c5..6cad533 100644
          mcpLogger.result_update(result_meta)
          return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..e308486 100644
+index aec07f9..ea6ebc8 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,12 @@ from __future__ import annotations
@@ -133,7 +133,7 @@ index aec07f9..e308486 100644
 +    def __init__(self, reason: str):
 +        super().__init__(f"ClawScan audit output invalid: {reason}")
 
- 
+
  class BaseAgent:
 @@ -70,6 +88,9 @@ class BaseAgent:
          self.original_task = ""
@@ -145,7 +145,7 @@ index aec07f9..e308486 100644
          # 在模型上下文窗口达到 60% 左右时开始压缩，给后续输出和工具结果留余量。
          self.max_history_tokens = max(int(self.llm.context_window * 0.6), 1)
          # 压缩时保留最近若干条对话，避免丢失当前执行轨迹。
-@@ -87,6 +108,29 @@ class BaseAgent:
+@@ -87,6 +108,31 @@ class BaseAgent:
      def set_repo_dir(self, repo_dir: str):
          self.repo_dir = repo_dir
 
@@ -163,19 +163,21 @@ index aec07f9..e308486 100644
 +        if self.coverage and self._request_room(messages) < 0:
 +            raise AuditOutputError("audit request exceeds the configured model context window")
 +
-+    def _prepare_unread(self) -> None:
-+        if not self.coverage or not self.coverage.unread_chars():
++    def _prepare_read(self) -> None:
++        if not self.coverage:
 +            return
 +        room = self._request_room(self.history) - 1536
 +        if room < self.coverage.batch_bytes and len(self.history) > 3:
 +            self.compact_history(keep=1)
 +            room = self._request_room(self.history) - 1536
++        if room < 4:
++            raise AuditOutputError("model context window has no room for an audit read")
 +        self.coverage.set_batch_limit(room)
 +
      def should_compact_history(self, usage: dict | None = None) -> bool:
          if len(self.history) - 2 <= self.keep_recent_msgs:
              return False
-@@ -97,8 +141,10 @@ class BaseAgent:
+@@ -97,8 +143,10 @@ class BaseAgent:
              return prompt_tokens >= self.max_history_tokens
          return len(self.history) > 24
 
@@ -188,7 +190,7 @@ index aec07f9..e308486 100644
 
          msgs_to_compact = []
          if self.summary_memory:
-@@ -111,6 +157,7 @@ class BaseAgent:
+@@ -111,6 +159,7 @@ class BaseAgent:
 
          compact_prompt = prompt_manager.load_template("compact")
          msgs_to_compact.append({"role": "user", "content": compact_prompt})
@@ -196,7 +198,7 @@ index aec07f9..e308486 100644
          compacted_msgs = self.llm.chat(msgs_to_compact)
          self.summary_memory = compacted_msgs
 
-@@ -118,7 +165,7 @@ class BaseAgent:
+@@ -118,7 +167,7 @@ class BaseAgent:
              self.original_task = self.history[1]["content"]
 
          system_prompt = self.history[0]
@@ -205,7 +207,7 @@ index aec07f9..e308486 100644
          self.history = [
              system_prompt,
              {"role": "user", "content": self._build_task_message()},
-@@ -136,7 +183,10 @@ class BaseAgent:
+@@ -136,7 +185,10 @@ class BaseAgent:
          return prompt_manager.format_prompt(template_name, **format_kwargs)
 
      def next_prompt(self):
@@ -217,7 +219,7 @@ index aec07f9..e308486 100644
 
      async def run(self):
          await self.initialize()
-@@ -147,6 +197,9 @@ class BaseAgent:
+@@ -147,6 +199,9 @@ class BaseAgent:
          result = ""
          while not self.is_finished and self.iter < self.max_iter:
              logger.debug(f"\n{'=' * 50}\nIteration {self.iter}\n{'=' * 50}")
@@ -227,7 +229,7 @@ index aec07f9..e308486 100644
              response, usage = self.llm.chat(self.history, self.debug, ret_usage=True)
              logger.debug(f"LLM Response: {response}")
 
-@@ -165,6 +218,8 @@ class BaseAgent:
+@@ -165,6 +220,8 @@ class BaseAgent:
                  self.compact_history()
 
          if not self.is_finished:
@@ -236,7 +238,7 @@ index aec07f9..e308486 100644
              logger.warning(f"Max iterations ({self.max_iter}) reached")
              mcpLogger.status_update(
                  self.step_id,
-@@ -209,6 +264,9 @@ class BaseAgent:
+@@ -209,6 +266,9 @@ class BaseAgent:
 
          mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
 
@@ -246,7 +248,7 @@ index aec07f9..e308486 100644
          if tool_name == "finish":
              self.is_finished = True
              logger.info("Finish tool called, final result formatted.")
-@@ -223,6 +281,7 @@ class BaseAgent:
+@@ -223,10 +283,14 @@ class BaseAgent:
                  result = clean_content(last_msg)
              else:
                  result = await self._format_final_output()
@@ -254,7 +256,14 @@ index aec07f9..e308486 100644
 
              mcpLogger.action_log(tool_id, tool_name, self.step_id, result)
              return result
-@@ -237,6 +296,7 @@ class BaseAgent:
+
++        if self.coverage and tool_name.lower() in ("read_file", "read_file_chunk", "search_files"):
++            self._prepare_read()
++
+         # 构造上下文
+         context = ToolContext(
+             llm=self.llm,
+@@ -237,6 +301,7 @@ class BaseAgent:
              folder=self.repo_dir,
              tool_dispatcher=self.dispatcher,
          )
@@ -262,7 +271,7 @@ index aec07f9..e308486 100644
 
          # 通过 Dispatcher 调用工具
          tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
-@@ -247,6 +307,8 @@ class BaseAgent:
+@@ -247,6 +312,8 @@ class BaseAgent:
              tool_args,
              str(tool_result),
          )
@@ -271,7 +280,7 @@ index aec07f9..e308486 100644
 
          # 添加下一轮提示
          next_p = self.next_prompt()
-@@ -265,7 +327,85 @@ class BaseAgent:
+@@ -265,7 +332,85 @@ class BaseAgent:
 
          return None
 
@@ -283,8 +292,8 @@ index aec07f9..e308486 100644
 +        """
 +        if not self.coverage:
 +            return False
-+        if tool_name == "read_unread":
-+            self._prepare_unread()
++        if tool_name and tool_name.lower() == "read_unread":
++            self._prepare_read()
 +            return False
 +        required = self.coverage.batches_left()
 +        steps_after = self.max_iter - self.iter - 1
@@ -304,7 +313,7 @@ index aec07f9..e308486 100644
 +            reason = "Your last call was not run: the remaining steps are needed for the unread text below."
 +        else:
 +            return False
-+        self._prepare_unread()
++        self._prepare_read()
 +        batch = self.coverage.next_batch()
 +        message = f"{reason}\n<data>{strip_surrogates(batch)}</data>"
 +        self.coverage.settle(True)
@@ -357,7 +366,7 @@ index aec07f9..e308486 100644
          next_p = self.next_prompt()
          if self.language == "en":
              reminder = (
-@@ -405,6 +545,7 @@ class BaseAgent:
+@@ -405,6 +550,7 @@ class BaseAgent:
          )
          recent_history.append({"role": "user", "content": formatting_prompt})
          final_output = ""
@@ -365,7 +374,7 @@ index aec07f9..e308486 100644
          for _ in range(3):
              final_output = self.llm.chat(recent_history)
              logger.info(f"Final Output: {final_output}")
-@@ -414,6 +555,13 @@ class BaseAgent:
+@@ -414,6 +560,13 @@ class BaseAgent:
                      break
              else:
                  break
@@ -533,10 +542,10 @@ index da78bec..e7f37df 100644
 +    }
 diff --git a/mcp_scan/tools/file/inspect_file.py b/mcp_scan/tools/file/inspect_file.py
 new file mode 100644
-index 0000000..8f963e2
+index 0000000..53d7921
 --- /dev/null
 +++ b/mcp_scan/tools/file/inspect_file.py
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,125 @@
 +# ClawScan addition: bounded, read-only inspection tools confined to the
 +# audited directory. They let the agent reach every part of a large or
 +# compiled file without a shell. Outputs stay below the agent history's
@@ -586,9 +595,9 @@ index 0000000..8f963e2
 +    offset = max(_int_arg(offset, 0), 0)
 +    length = min(max(_int_arg(length, READ_FILE_MAX_CHARS), 1), READ_FILE_MAX_CHARS)
 +    end = min(offset + length, len(content))
-+    next_offset = str(end) if end < len(content) else ""
 +    if context and getattr(context, "coverage", None):
-+        context.coverage.queue(file_path, offset, end)
++        end = context.coverage.read_end(file_path, content, offset, end)
++    next_offset = str(end) if end < len(content) else ""
 +    return {
 +        "message": f"Characters {offset}-{end} of {len(content)}.",
 +        "next_offset": next_offset,
@@ -652,8 +661,12 @@ index 0000000..8f963e2
 +            lines.append(f"{file_path}:{line} offset={index}: {snippet}")
 +            total += 1
 +    output = "\n".join(lines)
-+    if len(output) > SEARCH_MAX_OUTPUT_CHARS:
-+        output = output[:SEARCH_MAX_OUTPUT_CHARS] + "\n... (output limit reached; narrow the search)"
++    coverage = getattr(context, "coverage", None)
++    limited = output[:SEARCH_MAX_OUTPUT_CHARS]
++    if coverage:
++        limited = limited.encode(errors="replace")[:coverage.batch_bytes].decode(errors="ignore")
++    if limited != output:
++        output = limited + "\n... (output limit reached; narrow the search)"
 +    message = f"{total} match(es)"
 +    if omitted:
 +        message += f"; {omitted} more not shown, narrow the search"
@@ -723,13 +736,13 @@ index 0000000..3f0df22
 +    </tool>
 +</tools>
 diff --git a/mcp_scan/tools/file/read_file.py b/mcp_scan/tools/file/read_file.py
-index cc62764..23e5081 100644
+index cc62764..09a4072 100644
 --- a/mcp_scan/tools/file/read_file.py
 +++ b/mcp_scan/tools/file/read_file.py
 @@ -24,6 +24,10 @@ from mcp_scan.utils.loging import logger
  from mcp_scan.utils.tool_context import ToolContext
 
- 
+
 +READ_FILE_MAX_CHARS = 30000
 +READ_FILE_MAX_BYTES = 64 * 1024 * 1024
 +
@@ -737,7 +750,7 @@ index cc62764..23e5081 100644
  def _is_path_allowed(file_path: str, context: ToolContext | None) -> bool:
      if not context or not context.folder:
          return False
-@@ -65,11 +69,33 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
+@@ -65,11 +69,34 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
                  "message": f"Path is not a file: {file_path}",
              }
 
@@ -757,17 +770,18 @@ index cc62764..23e5081 100644
 +        # ClawScan: the agent history keeps only a prefix of results over 40000
 +        # characters, so a large file is returned in bounded chunks and the
 +        # remainder must be read explicitly.
++        end = min(len(content), READ_FILE_MAX_CHARS)
 +        if context and getattr(context, "coverage", None):
-+            context.coverage.queue(file_path, 0, min(len(content), READ_FILE_MAX_CHARS))
-+        if len(content) > READ_FILE_MAX_CHARS:
++            end = context.coverage.read_end(file_path, content, 0, end)
++        if len(content) > end:
 +            return {
 +                "message": (
 +                    f"File has {len(content)} characters; this result holds characters "
-+                    f"0-{READ_FILE_MAX_CHARS}. The rest is NOT shown. Read it with "
-+                    f"read_file_chunk(file_path, offset={READ_FILE_MAX_CHARS}) and continue "
++                    f"0-{end}. The rest is NOT shown. Read it with "
++                    f"read_file_chunk(file_path, offset={end}) and continue "
 +                    "until next_offset is empty, or use search_files to locate code."
 +                ),
-+                "data": content[:READ_FILE_MAX_CHARS],
++                "data": content[:end],
 +            }
          return {"data": content}
 
@@ -791,10 +805,10 @@ index 14fba93..65e7dae 100644
 
 diff --git a/mcp_scan/utils/audit_coverage.py b/mcp_scan/utils/audit_coverage.py
 new file mode 100644
-index 0000000..f378a1e
+index 0000000..72aa075
 --- /dev/null
 +++ b/mcp_scan/utils/audit_coverage.py
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,251 @@
 +# ClawScan addition: the harness, not the model, knows which text of the audited
 +# directory the model has been shown. Reads are recorded only once their whole
 +# result is in the agent's history, and unread text is handed over in batches.
@@ -945,7 +959,7 @@ index 0000000..f378a1e
 +            for lo, hi in file.gaps():
 +                while lo < hi:
 +                    space = room - _header_chars(file)
-+                    if space < min(hi - lo, MIN_SECTION_CHARS) and room != self.batch_bytes:
++                    if space < max(4, min(hi - lo, MIN_SECTION_CHARS)) and room != self.batch_bytes:
 +                        batch, room = batch + 1, self.batch_bytes
 +                        continue
 +                    if space < 4:
@@ -967,6 +981,12 @@ index 0000000..f378a1e
 +        for batch, *_ in self._sections():
 +            pass
 +        return batch
++
++    def read_end(self, path: str, text: str, start: int, end: int) -> int:
++        part = text[start:end].encode()[:self.batch_bytes].decode(errors="ignore")
++        end = min(start + len(part), len(text))
++        self.queue(path, start, end)
++        return end
 +
 +    def queue(self, path: str, start: int, end: int) -> None:
 +        self.pending.append((os.path.realpath(path), start, end))

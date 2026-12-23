@@ -298,3 +298,37 @@ def test_saved_partial_coverage_overrides_complete_note(tmp_path):
 
     meta = {"results": [], "scanNote": "complete", "coverage": {"readableCharacters": 100, "shownCharacters": 99}}
     assert to_sarif(meta)["runs"][0]["properties"]["scanNote"] == "possibly-incomplete"
+
+
+@pytest.mark.parametrize("tool", ["read_file", "read_file_chunk"])
+def test_individual_reads_fit_the_model_window(tmp_path, monkeypatch, tool):
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", "65536")
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    (plugin / "notes.md").write_text("日" * 30000)
+    first = f"Read.\n<function={tool}><parameter=file_path>plugin/notes.md</parameter></function>"
+    result, sarif, model = audit(tmp_path, [first, f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert_fully_shown(sarif["runs"][0])
+    assert 0 < model.requests[1]["messages"][-1]["content"].count("日") < 30000
+    assert sum(r["messages"][-1]["content"].count("日") for r in model.requests) == 30000
+
+
+def test_multiline_unread_result_reaches_history_verbatim(tmp_path):
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    lines = "x=1\n" * 8500
+    (plugin / "notes.md").write_text(lines)
+    result, sarif, model = audit(tmp_path, ["Read.\n<function=read_unread></function>", f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert lines in model.requests[1]["messages"][-1]["content"]
+    assert_fully_shown(sarif["runs"][0])
+
+
+def test_dense_search_fits_without_counting_snippets_as_coverage(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", "65536")
+    plugin = make_plugin(tmp_path, files=0, chars_each=0)
+    (plugin / "notes.md").write_text(("日" * 170 + "lookup" + "日" * 170) * 50)
+    first = "Search.\n<function=search_files><parameter=pattern>lookup</parameter></function>"
+    result, sarif, model = audit(tmp_path, [first, f"<empty>\n{FINISH}"])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert "output limit reached" in model.requests[1]["messages"][-1]["content"]
+    assert_fully_shown(sarif["runs"][0])

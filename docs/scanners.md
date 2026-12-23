@@ -383,7 +383,9 @@ patched runtime tracks which text of each file the model has been shown:
 - `read_unread` returns the next unshown text, up to 36,000 UTF-8 bytes from as
   many files as fit. Both explicit and forced reads budget one token per UTF-8
   byte against the configured context window, including retained messages,
-  framing and space for the reply. Older turns are summarized as needed. The prompt states the package size and step budget, and
+  framing and space for the reply. Older turns are summarized as needed.
+  Individual file reads use the same remaining byte budget and return character
+  offsets for continuation. The prompt states the package size and step budget, and
   every step reports what is left.
 - Calling `finish` early returns unread text instead of finishing. Findings
   already reported stay in the report unless the model explicitly disproves
