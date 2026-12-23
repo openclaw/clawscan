@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Finish plugin and Template audits that used to run out of steps on larger packages. The `aig-mcp` runtime now tracks what the auditor has been shown, hands over unread files in batches, does not accept an early finish while text is unread, and refuses packages over about 2.5 MB of readable UTF-8 text before any model call. Thanks @obviyus (#236).
 - Accept fully attested complete SkillSpector bundles and preserve native child findings, risk and exact filenames. Policy rules retain original child evidence without profile-specific classification. Thanks @Patrick-Erichsen (#143).
 - Never send a judge prompt larger than the judge declares. Profiles can declare `judge.inputLimit`; an oversized prompt fails closed with `judge.errorCode: input_too_large` and no model call. The `clawhub` and `clawhub-aig` profiles declare 1,048,576 characters, the Codex app-server's own refusal point, so prompts Codex accepts are sent byte-for-byte as before. Optional `judge.stagedReview` (off by default, and off in the built-in profiles until a real-model qualification) reviews oversized evidence in bounded, equally confined chunks with a deterministic severity floor, chunk caps, a staged-only compaction guard and typed fail-closed errors.
 - Upgrade the SkillSpector runtime to v2.13.7. A scanner budget that leaves a reference partially inspected no longer creates a HIGH `AE1` finding on its own; the report still records the gap.

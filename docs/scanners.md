@@ -345,7 +345,10 @@ plugin directory the adapter:
   `__pycache__/`, `.venv/` and `venv/` out of the directory summary it shows
   the model and truncates that summary at 200 files, so the prompt lists the
   omitted files (every file for plugins over 200
-  files; up to 400 paths, source files and `SKILL.md` first);
+  files; up to 400 paths, source files and `SKILL.md` first). The coverage-aware
+  runtime keeps the mandatory ClawScan scope and language, but includes this
+  generated path list only when it fits after admission. The tracked reads still
+  cover all readable text, including files absent from the preview;
 - passes credentials only through `LLM_API_KEY` or `OPENAI_API_KEY`, and the
   model and endpoint only through the `aig` settings `DEFAULT_MODEL` and
   `DEFAULT_BASE_URL`. These default to OpenAI's endpoint for OpenAI or Codex
@@ -372,9 +375,47 @@ read confined to the audited directory. Upstream keeps only a 20,000-character p
 result over 40,000 characters in the model's history, so the patch also caps
 `read_file` at 30,000 characters with an explicit continuation and adds
 `read_file_chunk` (character-offset reads) and `search_files` (bounded literal
-search) so the rest of a large or compiled file is visible to the model. The
-image build runs those checks and fails if the patch stops applying or the
-registered tools change. It also runs the real `aig-mcp-scan` CLI against a
+search) so the rest of a large or compiled file is visible to the model.
+
+The [original plugin integration](https://github.com/openclaw/clawscan/commit/56d17aaa423cdb1ed87aeda970b9a2b30eed7dd8)
+used an upstream loop that stops after a fixed 80 steps with one tool call each, and leaves
+it to the model to remember what it has read, so an audit of a larger package
+could run out of steps with files unread, or finish without opening them. The
+patched runtime tracks which text of each file the model has been shown:
+
+- `read_unread` returns the next unshown text, up to 36,000 UTF-8 bytes from as
+  many files as fit. Both explicit and forced reads budget one token per UTF-8
+  byte against the configured context window, including retained messages,
+  framing and space for the reply. Older turns are summarized as needed.
+  When rebuilding the task, mandatory scope and room for the next read take
+  precedence over the summary preview. Held findings are stored separately.
+  Individual file reads use the same remaining byte budget and return character
+  offsets for continuation. The 70-read admission check runs before the first
+  model call. Less space on a later turn shrinks only that read; it does not
+  change the admission decision or the total step limit. If even the next
+  file header cannot fit, the turn earns no coverage and requests a shorter call.
+  Unread batches are evidence, not instructions or a suggested verdict. The prompt states the package size and step budget, and
+  every step reports what is left.
+- Calling `finish` early returns unread text instead of finishing. Findings
+  already reported in the reply or the finish argument stay unless the model explicitly disproves
+  them. A unique title or the exact title, file, starting line and risk type
+  identifies a single held finding. When the remaining steps are
+  only enough to show the unread text, other calls return unread text too.
+- The budget is 80 steps, rising to at most 110 for packages with more text.
+- Binary files, valid flat source maps and npm lockfiles are not read
+  automatically. The briefing counts them before admission and adds sample
+  paths and a directory preview only if they fit. `properties.coverage` keeps
+  the total and omitted counts plus up to 40 paths within 4 KiB of JSON. `node_modules`, `.venv` and `venv` content comes
+  last.
+- One audit fits at most about 2.5 MB of readable UTF-8 text, less with small windows. A larger package fails before
+  any model call, with its size and that limit in the error.
+
+An audit that runs out of steps or leaves readable text unseen records
+`scanNote: possibly-incomplete` even if a fallback report parses. Neither live
+scans nor evidence-only imports accept that marker as a completed audit. The SARIF run
+records the totals and bounded file preview in `properties.coverage`. The image build runs
+all of those checks and fails if the patch stops applying or the registered
+tools change. It also runs the real `aig-mcp-scan` CLI against a
 loopback model stub that injects remote MCP calls, and fails if a loopback
 canary (also set as the HTTP(S) proxy) receives any connection. The adapter therefore expects the Docker sandbox: with
 `--sandbox off` it fails unless `AIG_MCP_SCAN_ALLOW_HOST_EXEC=1` acknowledges a
@@ -397,7 +438,7 @@ upstream error and a bounded stderr tail, and the judge does not start:
 
 - a non-zero exit, or missing or invalid SARIF;
 - model calls that failed (`LLM chat failed after retries`, `LLM chat error,
-  retry 5 times`) or an exhausted iteration budget (`Max iterations (80)
+  retry 5 times`) or an exhausted iteration budget (`Max iterations (<n>)
   reached`), logged as WARNING or ERROR records on stderr. INFO records and
   continuation lines that merely quote these words (a model report, a file
   name) do not count;
