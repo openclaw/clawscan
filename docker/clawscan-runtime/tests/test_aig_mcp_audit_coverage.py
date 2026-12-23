@@ -490,3 +490,36 @@ def test_merge_uses_parsed_locations_or_exact_unlocated_blocks(tmp_path, located
     result, sarif, _ = audit(tmp_path, [report, f"<empty>\n{FINISH}"])
     assert result.returncode == 0, result.stderr[-1000:]
     assert len(sarif["runs"][0]["results"]) == 2
+
+
+@pytest.mark.parametrize("window", [32768, 128000])
+def test_clawscan_caller_inventory_is_optional_but_scope_is_not(tmp_path, window):
+    template = tmp_path / "template"
+    folder = template / ("a" * 159)
+    folder.mkdir(parents=True)
+    (template / "CLAW.md").write_text("project notes")
+    for i in range(220):
+        (folder / f"image{i}.png").write_bytes(b"png\0")
+    paths = sorted(str(p.relative_to(tmp_path)) for p in template.rglob("*") if p.is_file())
+    scope = "This directory is an OpenClaw Template package, not a standalone MCP server or only a plugin. "
+    scope = scope.ljust(2190, "x") + " Audit the entire exact shipped package."
+    inventory = (
+        " The directory summary you are given omits these in-scope files (including dist/, build/ and .git/ content); "
+        "read them with read_file using these paths: " + ", ".join(paths) + "."
+    )
+    model, canary = ModelStub([f"<empty>\n{FINISH}"]), Canary()
+    try:
+        result = run_entry(tmp_path, model, canary.port, {"DEFAULT_MODEL_CONTEXT_WINDOW": str(window)},
+                           prompt=scope + inventory, repo="template")
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-1000:]
+    message = model.requests[0]["messages"][-1]["content"]
+    assert scope in message and "All responses should be in English." in message
+    assert (paths[-1] in message) == (window == 128000)
+    assert all(sum(len(m["content"].encode()) + 16 for m in req["messages"]) <= window - 2048 for req in model.requests)
+    run = json.loads((tmp_path / "out.sarif.json").read_text())["runs"][0]
+    assert run["properties"]["coverage"]["filesNotShownCount"] == 220
+    assert run["properties"]["scanNote"] == "complete"
+    assert_fully_shown(run)

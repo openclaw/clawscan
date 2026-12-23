@@ -345,7 +345,10 @@ plugin directory the adapter:
   `__pycache__/`, `.venv/` and `venv/` out of the directory summary it shows
   the model and truncates that summary at 200 files, so the prompt lists the
   omitted files (every file for plugins over 200
-  files; up to 400 paths, source files and `SKILL.md` first);
+  files; up to 400 paths, source files and `SKILL.md` first). The coverage-aware
+  runtime keeps the mandatory ClawScan scope and language, but includes this
+  generated path list only when it fits after admission. The tracked reads still
+  cover all readable text, including files absent from the preview;
 - passes credentials only through `LLM_API_KEY` or `OPENAI_API_KEY`, and the
   model and endpoint only through the `aig` settings `DEFAULT_MODEL` and
   `DEFAULT_BASE_URL`. These default to OpenAI's endpoint for OpenAI or Codex

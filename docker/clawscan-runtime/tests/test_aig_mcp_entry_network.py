@@ -125,7 +125,7 @@ def staged(tmp_path):
     return tmp_path
 
 
-def run_entry(workdir, model, canary_port, env_extra=None):
+def run_entry(workdir, model, canary_port, env_extra=None, *, prompt=None, repo="plugin"):
     proxy = f"http://127.0.0.1:{canary_port}"
     env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
     env.update({
@@ -140,7 +140,7 @@ def run_entry(workdir, model, canary_port, env_extra=None):
     })
     env.update(env_extra or {})
     return subprocess.run(
-        [sys.executable, "-m", "mcp_scan", "--repo", "plugin", "--language", "en",
+        [sys.executable, "-m", "mcp_scan", "--repo", repo, "--language", "en", *(["-p", prompt] if prompt else []),
          "-m", "stub-model", "-u", model.url, "-o", "out.sarif.json"],
         cwd=workdir, env=env, capture_output=True, text=True, timeout=300,
     )

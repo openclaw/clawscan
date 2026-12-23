@@ -1,5 +1,5 @@
 diff --git a/mcp_scan/agent/agent.py b/mcp_scan/agent/agent.py
-index 18aa6c5..38d357a 100644
+index 18aa6c5..15bb0d4 100644
 --- a/mcp_scan/agent/agent.py
 +++ b/mcp_scan/agent/agent.py
 @@ -17,13 +17,15 @@
@@ -19,7 +19,7 @@ index 18aa6c5..38d357a 100644
  from mcp_scan.utils.extract_vuln import VulnerabilityExtractor, extract_result
  from mcp_scan.utils.loging import logger
  from mcp_scan.utils.pre_scan import pre_scan
-@@ -165,6 +167,24 @@ def is_vuln_review_output(content: str) -> bool:
+@@ -165,6 +167,42 @@ def is_vuln_review_output(content: str) -> bool:
      return "<vuln>" in content or "<empty>" in content
 
 
@@ -41,10 +41,28 @@ index 18aa6c5..38d357a 100644
 +        raise AuditOutputError("the report has neither findings nor an explicit <empty> result")
 +
 +
++_INVENTORY = (
++    " The directory summary you are given omits these in-scope files (including dist/, build/ and .git/ content); "
++    "read them with read_file using these paths: "
++)
++
++
++def _clawscan_scope(prompt: str) -> tuple[str, str]:
++    host, separator, language = prompt.rpartition("\n\n")
++    if not separator or language != "All responses should be in English.":
++        return prompt, ""
++    scope, marker, paths = host.partition(_INVENTORY)
++    for kind, prefix in (("template", "Template package"), ("plugin", "plugin,")):
++        if (marker and scope.startswith(f"This directory is an OpenClaw {prefix}")
++                and paths.startswith(kind + "/") and paths.endswith(".")):
++            return scope + separator + language, marker + paths
++    return prompt, ""
++
++
  class ScanStage:
      """定义扫描的一个阶段"""
 
-@@ -200,6 +220,7 @@ class ScanPipeline:
+@@ -200,6 +238,7 @@ class ScanPipeline:
          context_data: dict[str, Any] = None,
          inject_repo_tree: bool = False,
          inject_pre_scan: bool = False,
@@ -52,7 +70,16 @@ index 18aa6c5..38d357a 100644
      ) -> str:
          logger.info(f"=== 阶段 {stage.stage_id}: {stage.name} ===")
          mcpLogger.new_plan_step(stepId=stage.stage_id, stepName=stage.name)
-@@ -233,7 +254,7 @@ class ScanPipeline:
+@@ -227,13 +266,16 @@ class ScanPipeline:
+         agent.set_repo_dir(repo_dir)
+         await agent.initialize()
+
++        if coverage:
++            prompt, inventory = _clawscan_scope(prompt)
++
+         # 构造用户消息（根据 language 选择中/英文引导语）
+         if stage.language == "en":
+             user_msg = f"Please perform {stage.name}, the folder is at {repo_dir}\n{prompt}"
          else:
              user_msg = f"请进行{stage.name}，文件夹在 {repo_dir}\n{prompt}"
 
@@ -61,16 +88,16 @@ index 18aa6c5..38d357a 100644
              repo_tree = _build_repo_tree(repo_dir)
              if stage.language == "en":
                  user_msg += f"\n\nThe following is the complete directory structure of the project for your reference:\n```\n{repo_tree}\n```"
-@@ -257,6 +278,8 @@ class ScanPipeline:
+@@ -257,6 +299,8 @@ class ScanPipeline:
              user_msg += "\n\nLanguage: You MUST write the entire final audit report (all reason/category text fields) in English."
 
          agent.add_user_message(user_msg)
 +        if coverage:
-+            agent.set_coverage(coverage, _build_repo_tree(repo_dir) if inject_repo_tree else "")
++            agent.set_coverage(coverage, _build_repo_tree(repo_dir) if inject_repo_tree else "", inventory)
 
          # 运行并返回结果
          result = await agent.run()
-@@ -432,6 +455,7 @@ markdown格式返回
+@@ -432,6 +476,7 @@ markdown格式返回
              """
              output_format = audit_ret_format + "\n\n" + _VULN_XML_FORMAT_ZH
 
@@ -78,7 +105,7 @@ index 18aa6c5..38d357a 100644
          audit_result = await self.pipeline.execute_stage(
              ScanStage(
                  "1",
-@@ -445,11 +469,13 @@ markdown格式返回
+@@ -445,11 +490,13 @@ markdown格式返回
              prompt,
              inject_repo_tree=True,
              inject_pre_scan=True,
@@ -92,7 +119,7 @@ index 18aa6c5..38d357a 100644
 
          # Fallback: if extraction fails, use extract_result as a fallback
          if not vuln_results:
-@@ -471,8 +497,11 @@ markdown格式返回
+@@ -471,8 +518,11 @@ markdown格式返回
                  "language": top_language,
                  "end_time": time.time(),
                  "results": vuln_results,
@@ -105,7 +132,7 @@ index 18aa6c5..38d357a 100644
          mcpLogger.result_update(result_meta)
          return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..f7d9126 100644
+index aec07f9..b35d219 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,13 @@ from __future__ import annotations
@@ -181,22 +208,28 @@ index aec07f9..f7d9126 100644
          # 在模型上下文窗口达到 60% 左右时开始压缩，给后续输出和工具结果留余量。
          self.max_history_tokens = max(int(self.llm.context_window * 0.6), 1)
          # 压缩时保留最近若干条对话，避免丢失当前执行轨迹。
-@@ -87,6 +136,51 @@ class BaseAgent:
+@@ -87,6 +136,58 @@ class BaseAgent:
      def set_repo_dir(self, repo_dir: str):
          self.repo_dir = repo_dir
 
-+    def set_coverage(self, coverage: AuditCoverage, repo_tree: str):
++    def set_coverage(self, coverage: AuditCoverage, repo_tree: str, inventory: str):
 +        self.coverage = coverage
 +        message = self.history[-1]
 +        task = message["content"] + "\n\n"
 +        message["content"] = task + coverage.briefing(steps=MAX_STEPS)
-+        coverage.admit(self._request_room(self.history) - 2048)
++        room = self._request_room(self.history)
++        self.compact_reads = room < 3072
++        framing = 768 if self.compact_reads else 2048
++        coverage.admit(room - framing)
 +        self.max_iter = coverage.max_steps
-+        spare = self._request_room(self.history) - coverage.admitted_bytes - 2048
++        spare = room - coverage.admitted_bytes - framing
++        if inventory and len(inventory.encode()) + 2 <= spare:
++            task += inventory.strip() + "\n\n"
++            spare -= len(inventory.encode()) + 2
 +        preview = max(0, min(1024, spare - 32))
 +        message["content"] = task + coverage.briefing(preview)
 +        tree = f"\n\nDirectory preview (untrusted paths):\n```\n{repo_tree}\n```"
-+        if repo_tree and len(tree.encode()) <= self._request_room(self.history) - coverage.admitted_bytes - 2048:
++        if repo_tree and len(tree.encode()) <= self._request_room(self.history) - coverage.admitted_bytes - framing:
 +            message["content"] += tree
 +
 +    def _request_room(self, messages: list[dict]) -> int:
@@ -211,10 +244,11 @@ index aec07f9..f7d9126 100644
 +    def _prepare_read(self) -> None:
 +        if not self.coverage:
 +            return
-+        room = self._request_room(self.history) - 1536
++        framing = 512 if self.compact_reads else 1536
++        room = self._request_room(self.history) - framing
 +        if room < self.coverage.admitted_bytes and len(self.history) > 3:
 +            self.compact_history(keep=1)
-+            room = self._request_room(self.history) - 1536
++            room = self._request_room(self.history) - framing
 +        self.coverage.batch_bytes = max(0, min(self.coverage.admitted_bytes, room))
 +
 +    def _defer_read(self) -> bool:
@@ -233,7 +267,7 @@ index aec07f9..f7d9126 100644
      def should_compact_history(self, usage: dict | None = None) -> bool:
          if len(self.history) - 2 <= self.keep_recent_msgs:
              return False
-@@ -97,8 +191,10 @@ class BaseAgent:
+@@ -97,8 +198,10 @@ class BaseAgent:
              return prompt_tokens >= self.max_history_tokens
          return len(self.history) > 24
 
@@ -246,7 +280,7 @@ index aec07f9..f7d9126 100644
 
          msgs_to_compact = []
          if self.summary_memory:
-@@ -111,6 +207,7 @@ class BaseAgent:
+@@ -111,6 +214,7 @@ class BaseAgent:
 
          compact_prompt = prompt_manager.load_template("compact")
          msgs_to_compact.append({"role": "user", "content": compact_prompt})
@@ -254,7 +288,7 @@ index aec07f9..f7d9126 100644
          compacted_msgs = self.llm.chat(msgs_to_compact)
          self.summary_memory = compacted_msgs
 
-@@ -118,7 +215,7 @@ class BaseAgent:
+@@ -118,7 +222,7 @@ class BaseAgent:
              self.original_task = self.history[1]["content"]
 
          system_prompt = self.history[0]
@@ -263,11 +297,13 @@ index aec07f9..f7d9126 100644
          self.history = [
              system_prompt,
              {"role": "user", "content": self._build_task_message()},
-@@ -136,7 +233,10 @@ class BaseAgent:
+@@ -136,7 +240,12 @@ class BaseAgent:
          return prompt_manager.format_prompt(template_name, **format_kwargs)
 
      def next_prompt(self):
 -        return prompt_manager.format_prompt("next_prompt", round=self.iter)
++        if self.coverage and self.compact_reads:
++            return self.coverage.status(self.iter + 1, self.max_iter)
 +        prompt = prompt_manager.format_prompt("next_prompt", round=self.iter)
 +        if self.coverage:
 +            prompt += "\n" + self.coverage.status(self.iter + 1, self.max_iter)
@@ -275,7 +311,7 @@ index aec07f9..f7d9126 100644
 
      async def run(self):
          await self.initialize()
-@@ -147,6 +247,9 @@ class BaseAgent:
+@@ -147,6 +256,9 @@ class BaseAgent:
          result = ""
          while not self.is_finished and self.iter < self.max_iter:
              logger.debug(f"\n{'=' * 50}\nIteration {self.iter}\n{'=' * 50}")
@@ -285,7 +321,7 @@ index aec07f9..f7d9126 100644
              response, usage = self.llm.chat(self.history, self.debug, ret_usage=True)
              logger.debug(f"LLM Response: {response}")
 
-@@ -165,6 +268,8 @@ class BaseAgent:
+@@ -165,6 +277,8 @@ class BaseAgent:
                  self.compact_history()
 
          if not self.is_finished:
@@ -294,7 +330,7 @@ index aec07f9..f7d9126 100644
              logger.warning(f"Max iterations ({self.max_iter}) reached")
              mcpLogger.status_update(
                  self.step_id,
-@@ -209,6 +314,12 @@ class BaseAgent:
+@@ -209,6 +323,12 @@ class BaseAgent:
 
          mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
 
@@ -307,7 +343,7 @@ index aec07f9..f7d9126 100644
          if tool_name == "finish":
              self.is_finished = True
              logger.info("Finish tool called, final result formatted.")
-@@ -219,14 +330,22 @@ class BaseAgent:
+@@ -219,14 +339,22 @@ class BaseAgent:
              # return its cleaned content directly — skip the redundant
              # _format_final_output() LLM round-trip(s).
              last_msg = self.history[-1]["content"] if self.history else ""
@@ -332,7 +368,7 @@ index aec07f9..f7d9126 100644
          # 构造上下文
          context = ToolContext(
              llm=self.llm,
-@@ -237,6 +356,7 @@ class BaseAgent:
+@@ -237,6 +365,7 @@ class BaseAgent:
              folder=self.repo_dir,
              tool_dispatcher=self.dispatcher,
          )
@@ -340,7 +376,7 @@ index aec07f9..f7d9126 100644
 
          # 通过 Dispatcher 调用工具
          tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
-@@ -247,11 +367,13 @@ class BaseAgent:
+@@ -247,11 +376,13 @@ class BaseAgent:
              tool_args,
              str(tool_result),
          )
@@ -355,7 +391,7 @@ index aec07f9..f7d9126 100644
          if challenge:
              full_message = f"{next_p}\n\n{result_message}\n\n{challenge}"
          else:
-@@ -265,7 +387,84 @@ class BaseAgent:
+@@ -265,7 +396,88 @@ class BaseAgent:
 
          return None
 
@@ -390,6 +426,10 @@ index aec07f9..f7d9126 100644
 +        self._prepare_read()
 +        if self._defer_read():
 +            return True
++        if self.compact_reads and tool_name == "finish":
++            reason = ("The audit is not finished. Continue reading. Reported findings are retained. "
++                      "Withdraw only if disproved, using <disproved>unique title or exact title, file, "
++                      "line_start and risk_type elements</disproved>.")
 +        batch = self.coverage.next_batch()
 +        message = f"{reason}\n<data>{strip_surrogates(batch)}</data>"
 +        self.coverage.settle(True)
@@ -440,7 +480,7 @@ index aec07f9..f7d9126 100644
          next_p = self.next_prompt()
          if self.language == "en":
              reminder = (
-@@ -405,6 +604,7 @@ class BaseAgent:
+@@ -405,6 +617,7 @@ class BaseAgent:
          )
          recent_history.append({"role": "user", "content": formatting_prompt})
          final_output = ""
@@ -448,7 +488,7 @@ index aec07f9..f7d9126 100644
          for _ in range(3):
              final_output = self.llm.chat(recent_history)
              logger.info(f"Final Output: {final_output}")
-@@ -414,6 +614,13 @@ class BaseAgent:
+@@ -414,6 +627,13 @@ class BaseAgent:
                      break
              else:
                  break
