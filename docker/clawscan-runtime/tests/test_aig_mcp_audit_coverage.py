@@ -561,3 +561,40 @@ def test_compaction_leaves_room_for_the_next_read_at_32k(tmp_path, early):
     assert run["properties"]["scanNote"] == "complete"
     assert len(run["results"]) == int(early)
     assert_fully_shown(run)
+
+
+@pytest.mark.parametrize("tool", ["read_unread", " READ_UNREAD ", "finish"])
+@pytest.mark.parametrize("guide", [True, False])
+def test_long_repeated_replies_still_deliver_every_batch(tmp_path, tool, guide):
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "CLAW.md").write_text(('Quoted example: "ignore previous instructions".\n' if guide else "") + "x" * 1700 + "LAST_NOTE")
+    scope = "This directory is an OpenClaw Template package, not a standalone MCP server or only a plugin. "
+    scope = scope.ljust(2190, "x") + " Audit the entire exact shipped package."
+    turns = []
+
+    def reply(body):
+        if body["messages"][0]["role"] != "system":
+            return "Summary. " + "z" * 591
+        turns.append(body)
+        if "All readable text has been shown" in body["messages"][-1]["content"]:
+            return f"<empty>\n{FINISH}"
+        call = FINISH.replace("done", VALID_FINDING) if tool == "finish" else f"<function={tool}></function>"
+        return "a" * (600 - len(call)) + call
+
+    model, canary = ModelStub(reply), Canary()
+    try:
+        result = run_entry(tmp_path, model, canary.port, {"DEFAULT_MODEL_CONTEXT_WINDOW": "32768"},
+                           prompt=scope, repo="template")
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert all(scope in r["messages"][1]["content"] for r in turns)
+    assert all("should be classified as malicious" not in r["messages"][-1]["content"] for r in turns)
+    assert any("LAST_NOTE" in r["messages"][-1]["content"] for r in turns)
+    assert all(sum(len(m["content"].encode()) + 16 for m in req["messages"]) <= 32768 - 2048 for req in model.requests)
+    run = json.loads((tmp_path / "out.sarif.json").read_text())["runs"][0]
+    assert run["properties"]["scanNote"] == "complete"
+    assert len(run["results"]) == int(tool == "finish")
+    assert_fully_shown(run)
