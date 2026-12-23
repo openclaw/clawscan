@@ -400,3 +400,48 @@ def test_final_wrapped_report_is_not_lost_to_reformatting(tmp_path):
     result, sarif, _ = audit(tmp_path, [f"<empty>\n{FINISH}", f"<finish>{VALID_FINDING}</finish>", "<empty>"])
     assert result.returncode == 0, result.stderr[-1000:]
     assert len(sarif["runs"][0]["results"]) == 1
+
+
+@pytest.mark.parametrize("wrapper", ["<finish>done</finish>", FINISH])
+@pytest.mark.parametrize("early", [True, False])
+def test_overlapping_reports_keep_each_location_once(tmp_path, wrapper, early):
+    make_plugin(tmp_path, files=1, chars_each=30)
+    a, b = finding("A", "a.js"), finding("A", "b.js")
+    report = a + "\n" + wrapper.replace("done", a + "\n" + b)
+    empty = f"<empty>\n{FINISH}"
+    result, sarif, _ = audit(tmp_path, [report, empty] if early else [empty, report])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert sorted(item["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                  for item in sarif["runs"][0]["results"]) == ["a.js", "b.js"]
+
+
+@pytest.mark.parametrize("wrapper", ["<finish>done</finish>", FINISH])
+def test_wrapped_report_preserves_escaped_field_text(tmp_path, wrapper):
+    make_plugin(tmp_path, files=1, chars_each=30)
+    quoted = VALID_FINDING.replace("Reads stored", "Quotes &lt;vuln&gt; then reads stored")
+    result, sarif, _ = audit(tmp_path, [f"<empty>\n{FINISH}", wrapper.replace("done", quoted)])
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert len(sarif["runs"][0]["results"]) == 1
+    assert "Quotes" in json.dumps(sarif["runs"][0]["results"])
+
+
+def test_first_reply_can_leave_less_room_than_the_retry_prompt(tmp_path, monkeypatch):
+    window = 32768
+    monkeypatch.setenv("DEFAULT_MODEL_CONTEXT_WINDOW", str(window))
+    make_plugin(tmp_path, files=1, chars_each=30)
+    first = True
+
+    def reply(body):
+        nonlocal first
+        if first:
+            first = False
+            used = sum(len(m["content"].encode()) + 16 for m in body["messages"])
+            action = FINISH.replace("done", VALID_FINDING)
+            return "a" * (window - used - 2048 - 16 - 50 - len(action)) + action
+        return f"<empty>\n{FINISH}"
+
+    result, sarif, model = audit(tmp_path, reply)
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert len(sarif["runs"][0]["results"]) == 1
+    assert_fully_shown(sarif["runs"][0])
+    assert all(sum(len(m["content"].encode()) + 16 for m in req["messages"]) <= window - 2048 for req in model.requests)

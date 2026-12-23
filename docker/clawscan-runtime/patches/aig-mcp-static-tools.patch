@@ -97,7 +97,7 @@ index 18aa6c5..6cad533 100644
          mcpLogger.result_update(result_meta)
          return result_meta
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..1119dab 100644
+index aec07f9..4d03c7f 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -21,9 +21,12 @@ from __future__ import annotations
@@ -113,7 +113,7 @@ index aec07f9..1119dab 100644
  from mcp_scan.utils.llm import LLM
  from mcp_scan.utils.loging import logger
  from mcp_scan.utils.parse import clean_content, parse_tool_invocations
-@@ -32,6 +35,21 @@ from mcp_scan.utils.tool_context import ToolContext
+@@ -32,6 +35,39 @@ from mcp_scan.utils.tool_context import ToolContext
 
  _MAX_HISTORY_TOOL_RESULT_CHARS = 40000
  _TOOL_RESULT_PREVIEW_CHARS = 20000
@@ -127,6 +127,24 @@ index aec07f9..1119dab 100644
 +    return tuple(value.group(1).strip() if value else "" for value in values)
 +
 +
++def _finish_report(visible: str, wrapped: str) -> str:
++    if not any(tag in wrapped for tag in ("<vuln>", "<empty>", "<disproved>")):
++        return visible
++    seen = {_finding_key(block) for block in _VULN_BLOCK.findall(visible) if block.endswith("</vuln>")}
++
++    def distinct(match: re.Match) -> str:
++        block = match.group()
++        key = _finding_key(block)
++        if not all(key) or not block.endswith("</vuln>"):
++            return block
++        if key in seen:
++            return ""
++        seen.add(key)
++        return block
++
++    return (visible + "\n" + _VULN_BLOCK.sub(distinct, wrapped)).strip()
++
++
 +class AuditOutputError(RuntimeError):
 +    """ClawScan: the audit produced no usable result; never report it as clean."""
 +
@@ -135,7 +153,7 @@ index aec07f9..1119dab 100644
 
 
  class BaseAgent:
-@@ -70,6 +88,9 @@ class BaseAgent:
+@@ -70,6 +106,9 @@ class BaseAgent:
          self.original_task = ""
          self.summary_memory = ""
          self.tool_cache: dict[str, str] = {}
@@ -145,7 +163,7 @@ index aec07f9..1119dab 100644
          # 在模型上下文窗口达到 60% 左右时开始压缩，给后续输出和工具结果留余量。
          self.max_history_tokens = max(int(self.llm.context_window * 0.6), 1)
          # 压缩时保留最近若干条对话，避免丢失当前执行轨迹。
-@@ -87,6 +108,37 @@ class BaseAgent:
+@@ -87,6 +126,42 @@ class BaseAgent:
      def set_repo_dir(self, repo_dir: str):
          self.repo_dir = repo_dir
 
@@ -175,15 +193,20 @@ index aec07f9..1119dab 100644
 +    def _defer_read(self) -> bool:
 +        if self.coverage.can_start_batch() and self.coverage.batch_bytes >= 4:
 +            return False
-+        self.history.append({"role": "user", "content": (
++        reminder = {"role": "user", "content": (
 +            "No text was delivered this turn. Use a short read_unread call to continue the audit."
-+        )})
++        )}
++        if self._request_room([*self.history, reminder]) < 0:
++            self.history.pop()
++            if self._request_room([*self.history, reminder]) < 0:
++                return True
++        self.history.append(reminder)
 +        return True
 +
      def should_compact_history(self, usage: dict | None = None) -> bool:
          if len(self.history) - 2 <= self.keep_recent_msgs:
              return False
-@@ -97,8 +149,10 @@ class BaseAgent:
+@@ -97,8 +172,10 @@ class BaseAgent:
              return prompt_tokens >= self.max_history_tokens
          return len(self.history) > 24
 
@@ -196,7 +219,7 @@ index aec07f9..1119dab 100644
 
          msgs_to_compact = []
          if self.summary_memory:
-@@ -111,6 +165,7 @@ class BaseAgent:
+@@ -111,6 +188,7 @@ class BaseAgent:
 
          compact_prompt = prompt_manager.load_template("compact")
          msgs_to_compact.append({"role": "user", "content": compact_prompt})
@@ -204,7 +227,7 @@ index aec07f9..1119dab 100644
          compacted_msgs = self.llm.chat(msgs_to_compact)
          self.summary_memory = compacted_msgs
 
-@@ -118,7 +173,7 @@ class BaseAgent:
+@@ -118,7 +196,7 @@ class BaseAgent:
              self.original_task = self.history[1]["content"]
 
          system_prompt = self.history[0]
@@ -213,7 +236,7 @@ index aec07f9..1119dab 100644
          self.history = [
              system_prompt,
              {"role": "user", "content": self._build_task_message()},
-@@ -136,7 +191,10 @@ class BaseAgent:
+@@ -136,7 +214,10 @@ class BaseAgent:
          return prompt_manager.format_prompt(template_name, **format_kwargs)
 
      def next_prompt(self):
@@ -225,7 +248,7 @@ index aec07f9..1119dab 100644
 
      async def run(self):
          await self.initialize()
-@@ -147,6 +205,9 @@ class BaseAgent:
+@@ -147,6 +228,9 @@ class BaseAgent:
          result = ""
          while not self.is_finished and self.iter < self.max_iter:
              logger.debug(f"\n{'=' * 50}\nIteration {self.iter}\n{'=' * 50}")
@@ -235,7 +258,7 @@ index aec07f9..1119dab 100644
              response, usage = self.llm.chat(self.history, self.debug, ret_usage=True)
              logger.debug(f"LLM Response: {response}")
 
-@@ -165,6 +226,8 @@ class BaseAgent:
+@@ -165,6 +249,8 @@ class BaseAgent:
                  self.compact_history()
 
          if not self.is_finished:
@@ -244,24 +267,20 @@ index aec07f9..1119dab 100644
              logger.warning(f"Max iterations ({self.max_iter}) reached")
              mcpLogger.status_update(
                  self.step_id,
-@@ -209,6 +272,16 @@ class BaseAgent:
+@@ -209,6 +295,12 @@ class BaseAgent:
 
          mcpLogger.tool_used(self.step_id, tool_id, tool_name, "done", tool_name, f"{params}")
 
 +        report = ""
 +        if tool_name == "finish" and self.coverage:
-+            report = clean_content(self.history[-1]["content"])
-+            wrapped = tool_args.get("content", "")
-+            if wrapped and any(tag in wrapped for tag in ("<vuln>", "<empty>", "<disproved>")):
-+                if wrapped.strip() != report.strip():
-+                    report = f"{report}\n{wrapped}".strip()
++            report = _finish_report(clean_content(self.history[-1]["content"]), tool_args.get("content", ""))
 +        if self._deliver_unread(tool_name, report):
 +            return None
 +
          if tool_name == "finish":
              self.is_finished = True
              logger.info("Finish tool called, final result formatted.")
-@@ -219,14 +292,22 @@ class BaseAgent:
+@@ -219,14 +311,22 @@ class BaseAgent:
              # return its cleaned content directly — skip the redundant
              # _format_final_output() LLM round-trip(s).
              last_msg = self.history[-1]["content"] if self.history else ""
@@ -286,7 +305,7 @@ index aec07f9..1119dab 100644
          # 构造上下文
          context = ToolContext(
              llm=self.llm,
-@@ -237,6 +318,7 @@ class BaseAgent:
+@@ -237,6 +337,7 @@ class BaseAgent:
              folder=self.repo_dir,
              tool_dispatcher=self.dispatcher,
          )
@@ -294,7 +313,7 @@ index aec07f9..1119dab 100644
 
          # 通过 Dispatcher 调用工具
          tool_result = await self.dispatcher.call_tool(tool_name, tool_args, context)
-@@ -247,11 +329,13 @@ class BaseAgent:
+@@ -247,11 +348,13 @@ class BaseAgent:
              tool_args,
              str(tool_result),
          )
@@ -309,7 +328,7 @@ index aec07f9..1119dab 100644
          if challenge:
              full_message = f"{next_p}\n\n{result_message}\n\n{challenge}"
          else:
-@@ -265,7 +349,84 @@ class BaseAgent:
+@@ -265,7 +368,84 @@ class BaseAgent:
 
          return None
 
@@ -394,7 +413,7 @@ index aec07f9..1119dab 100644
          next_p = self.next_prompt()
          if self.language == "en":
              reminder = (
-@@ -405,6 +566,7 @@ class BaseAgent:
+@@ -405,6 +585,7 @@ class BaseAgent:
          )
          recent_history.append({"role": "user", "content": formatting_prompt})
          final_output = ""
@@ -402,7 +421,7 @@ index aec07f9..1119dab 100644
          for _ in range(3):
              final_output = self.llm.chat(recent_history)
              logger.info(f"Final Output: {final_output}")
-@@ -414,6 +576,13 @@ class BaseAgent:
+@@ -414,6 +595,13 @@ class BaseAgent:
                      break
              else:
                  break
@@ -1095,6 +1114,53 @@ index 0000000..0f4396b
 +def _decode(path: str) -> str:
 +    with open(path, encoding="utf-8", errors="replace") as f:
 +        return f.read()
+diff --git a/mcp_scan/utils/parse.py b/mcp_scan/utils/parse.py
+index 5ccdedb..9608443 100644
+--- a/mcp_scan/utils/parse.py
++++ b/mcp_scan/utils/parse.py
+@@ -21,6 +21,15 @@ import re
+ from typing import Any
+
+
++def _argument(tool: str, name: str, raw: str) -> str:
++    value = raw.strip()
++    if tool == "finish" and name == "content" and any(
++        marker in value for marker in ("<vuln>", "<empty>", "<disproved>")
++    ):
++        return value
++    return html.unescape(value)
++
++
+ def _parse_tags(content: str, tag_name: str) -> list[dict[str, Any]]:
+     results = []
+     regex_pattern = f"<{tag_name}=([^>]+)>\n?(.*?)</{tag_name}.*?>"
+@@ -38,7 +47,7 @@ def _parse_tags(content: str, tag_name: str) -> list[dict[str, Any]]:
+         args = {}
+         for param_match in param_matches:
+             p_name = param_match.group(1)
+-            p_value = html.unescape(param_match.group(2).strip())
++            p_value = _argument(fn_name, p_name, param_match.group(2))
+             args[p_name] = p_value
+
+         results.append({"toolName": fn_name, "args": args})
+@@ -55,7 +64,7 @@ def parse_tool_invocations(content: str) -> dict[str, Any] | None:
+             invocations = [
+                 {
+                     "toolName": "finish",
+-                    "args": {"content": html.unescape(finish_match.group(1).strip())},
++                    "args": {"content": _argument("finish", "content", finish_match.group(1))},
+                 }
+             ]
+     # Fallback: handle unclosed <function=finish> tags (LLM sometimes omits </function>)
+@@ -74,7 +83,7 @@ def parse_tool_invocations(content: str) -> dict[str, Any] | None:
+             )
+             args = {}
+             if param_match:
+-                args[param_match.group(1)] = html.unescape(param_match.group(2).strip())
++                args[param_match.group(1)] = _argument("finish", param_match.group(1), param_match.group(2))
+             invocations = [{"toolName": "finish", "args": args}]
+     return invocations[0] if invocations else None
+
 diff --git a/mcp_scan/utils/sarif_formatter.py b/mcp_scan/utils/sarif_formatter.py
 index c7db0ae..07e9add 100644
 --- a/mcp_scan/utils/sarif_formatter.py
