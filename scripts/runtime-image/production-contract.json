@@ -107,7 +107,7 @@
       "typing-inspection": "0.4.4",
       "iniconfig": "2.3.1",
       "pluggy": "1.7.0",
-      "pytest": "9.0.2",
+      "pytest": "9.0.3",
       "tree-sitter-bash": "0.25.1",
       "tree-sitter-typescript": "0.23.2"
     },
@@ -136,7 +136,7 @@
       "packaging": "26.3",
       "pluggy": "1.7.0",
       "pygments": "2.21.0",
-      "pytest": "9.0.2",
+      "pytest": "9.0.3",
       "pip": "25.0.1"
     }
   },
@@ -149,5 +149,5 @@
     "test_skillspector_bounded_packing.py": "04d62680025a8389e0f210df1c392a0b2e9630b8ec15bad63f63de9ac3ccd7c1",
     "test_skillspector_reference_budget.py": "906ecef01c88b0ce01e5f83760657c8be928cc4fd0f1c1d9fa5d17d184c9fba7"
   },
-  "scope": "One explicit source snapshot and observed host-worker dependency contract. A changed runtime tree requires fresh reviewed bindings and qualification. No production readiness or original-package acceptance is conferred."
+  "scope": "One explicit source snapshot and host-worker dependency contract with a maintained pytest pin. A changed runtime tree requires fresh reviewed bindings and qualification. No production readiness or original-package acceptance is conferred."
 }
