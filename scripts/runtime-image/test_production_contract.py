@@ -150,11 +150,12 @@ class ProductionContractTests(unittest.TestCase):
         manifest = json.loads(
             Path(contract.__file__).with_name("production-contract.json").read_text()
         )
-        self.assertEqual(len(manifest["expected_packages"]["skillspector"]), 79)
+        self.assertEqual(len(manifest["expected_packages"]["skillspector"]), 80)
         self.assertEqual(len(manifest["expected_packages"]["aig"]), 26)
         self.assertEqual(manifest["expected_packages"]["aig"]["pip"], "25.0.1")
-        self.assertEqual(manifest["expected_packages"]["skillspector"]["skillspector"], "2.13.7")
-        self.assertEqual(len(manifest["tests"]), 7)
+        self.assertEqual(manifest["expected_packages"]["skillspector"]["skillspector"], "2.14.0")
+        self.assertEqual(len(manifest["tests"]), 8)
+        self.assertIn("test_skillspector_ledger_capacity.py", manifest["tests"])
         self.assertIn("test_skillspector_reference_budget.py", manifest["tests"])
         self.assertEqual(
             manifest["tests"]["test_skillspector_javascript_validator_type_budget.py"],
