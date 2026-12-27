@@ -6243,7 +6243,7 @@ index a838112..29f8c54 100644
          )
          batches = analyzer.get_batches(available_components, file_cache)
 diff --git a/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py b/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
-index 2af53f0..6523648 100644
+index 2af53f0..7c1bf69 100644
 --- a/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
 +++ b/src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py
 @@ -52,12 +52,14 @@ from skillspector.bash_syntax import (
@@ -7282,18 +7282,33 @@ index 2af53f0..6523648 100644
      json_strings: list[tuple[int, int]] = []
      json_operand_spans: list[tuple[int, int]] = []
      python_source = None
-@@ -15716,6 +16315,10 @@ def _has_bounded_parse_exhaustion(
+@@ -15716,6 +16315,25 @@ def _has_bounded_parse_exhaustion(
          structural_quote_openers = json_projection.openers
      elif file_type in {"json", "markdown"} and complete_context:
          json_strings = validated_json_string_spans(content, check_runtime)
 +        if file_type == "markdown":
-+            json_strings.extend(validated_inline_json_string_spans(content, check_runtime))
++            incomplete_inline_json: list[tuple[int, int]] = []
++            json_strings.extend(
++                validated_inline_json_string_spans(
++                    content, check_runtime, incomplete=incomplete_inline_json
++                )
++            )
++            if incomplete_inline_json:
++                start, end = incomplete_inline_json[0]
++                return StaticParserDiagnostic(
++                    ParserCause.UNSUPPORTED_SYNTAX,
++                    ParserCheck.JSON_STRING_DECODING,
++                    start,
++                    end,
++                    ParserUncheckedScope.EXPRESSION,
++                    location_precision="enclosing_expression",
++                )
 +            json_strings.extend(frontmatter_json_string_spans(content, check_runtime))
 +            json_strings = sorted(set(json_strings))
          structural_quote_closers = {end - 1 for _, end in json_strings}
          structural_quote_openers = {start for start, _ in json_strings}
      proven_decoded_json = (
-@@ -15798,7 +16401,14 @@ def _has_bounded_parse_exhaustion(
+@@ -15798,7 +16416,14 @@ def _has_bounded_parse_exhaustion(
              word_apostrophes=word_apostrophes,
              directory_tree_markers=word_apostrophes,
              literal_label_positions=structural_quote_closers if word_apostrophes else None,
@@ -7309,7 +7324,7 @@ index 2af53f0..6523648 100644
              fence_regions=document_fences,
              hardware_apostrophe_ambiguity=hardware_apostrophe_ambiguity,
              hardware_apostrophe_locations=hardware_apostrophe_locations,
-@@ -15909,15 +16519,46 @@ def _has_bounded_parse_exhaustion(
+@@ -15909,15 +16534,46 @@ def _has_bounded_parse_exhaustion(
      quote_limits = None
      printf_execution: list[StaticParserDiagnostic] = []
      printf_consumers: list[StaticParserDiagnostic] = []
@@ -7358,7 +7373,7 @@ index 2af53f0..6523648 100644
          shell_word_content = _quoted_printf_assignments(
              content,
              shell_word_content,
-@@ -15930,7 +16571,7 @@ def _has_bounded_parse_exhaustion(
+@@ -15930,7 +16586,7 @@ def _has_bounded_parse_exhaustion(
              quote_limits = bash_quote_limits | quote_limits
      elif file_type == "markdown" and complete_context:
          quote_limits = {}
@@ -7367,7 +7382,7 @@ index 2af53f0..6523648 100644
              check_runtime()
              closers: set[int] = set()
              limits = _shell_quoted_candidate_limits(
-@@ -15946,7 +16587,11 @@ def _has_bounded_parse_exhaustion(
+@@ -15946,7 +16602,11 @@ def _has_bounded_parse_exhaustion(
          and file_type in {"shell", "markdown"}
          and may_have_formatted_loop(native_shell_input)
      ):
@@ -7380,7 +7395,7 @@ index 2af53f0..6523648 100644
          # A setting in an earlier example can change later command bindings
          # or arithmetic evaluation. Prefer the raw diagnostic in that case.
          if (
-@@ -15979,6 +16624,18 @@ def _has_bounded_parse_exhaustion(
+@@ -15979,6 +16639,18 @@ def _has_bounded_parse_exhaustion(
                          # offsets. Findings still use the complete raw source.
                          view[low:high] = "0x0".ljust(high - low)
                      shell_word_content = "".join(view)
@@ -7399,7 +7414,7 @@ index 2af53f0..6523648 100644
      # Perl ``eval BLOCK`` is recognized from its clause-initial ``eval`` and the
      # adjacent brace alone, so unlike quote ownership it needs no full context.
      # Raw command words and nested command strings can have their own quote
-@@ -16007,8 +16664,8 @@ def _has_bounded_parse_exhaustion(
+@@ -16007,8 +16679,8 @@ def _has_bounded_parse_exhaustion(
          source_commands=source_commands if file_type == "shell" and complete_context else None,
          complete_context=complete_context,
          **(
@@ -7410,7 +7425,7 @@ index 2af53f0..6523648 100644
              else {}
          ),
          **(
-@@ -16100,6 +16757,10 @@ def _has_bounded_parse_exhaustion(
+@@ -16100,6 +16772,10 @@ def _has_bounded_parse_exhaustion(
              if native_index >= 0
              else None
          )
@@ -7421,7 +7436,7 @@ index 2af53f0..6523648 100644
          tokens, command_end, exhausted = _bounded_shell_tokens(
              content,
              command_start,
-@@ -16319,6 +16980,10 @@ def _has_bounded_parse_exhaustion(
+@@ -16319,6 +16995,10 @@ def _has_bounded_parse_exhaustion(
          )
          if diagnostic is not None:
              return diagnostic.shifted(start)
@@ -7432,7 +7447,7 @@ index 2af53f0..6523648 100644
      return None
  
  
-@@ -16400,6 +17065,7 @@ def analyze(
+@@ -16400,6 +17080,7 @@ def analyze(
      check_runtime: Callable[[], None] | None = None,
      _direct_shell_only: bool = False,
      defer_variable_reconciliation: bool = False,
@@ -7440,7 +7455,7 @@ index 2af53f0..6523648 100644
  ) -> list[AnalyzerFinding]:
      """Analyze content for tool misuse patterns (TM1–TM3)."""
      runtime_check = check_runtime or (lambda: None)
-@@ -16426,6 +17092,7 @@ def analyze(
+@@ -16426,6 +17107,7 @@ def analyze(
  
      tag = [PatternCategory.TOOL_MISUSE.value]
      tm1_findings_by_key: dict[tuple[int, str], AnalyzerFinding] = {}
@@ -7448,7 +7463,7 @@ index 2af53f0..6523648 100644
      direct_safety_by_line: dict[int, tuple[bool, bool]] = {}
  
      variable_limits: list[static_runner._StaticResourceLimitError] = []
-@@ -16491,6 +17158,7 @@ def analyze(
+@@ -16491,6 +17173,7 @@ def analyze(
          direct_shell_only=_direct_shell_only,
          shell_content=shell_content,
          variable_matches=[match for _, match in variable_matches.values()],
@@ -7456,7 +7471,7 @@ index 2af53f0..6523648 100644
          check_runtime=check_runtime,
          file_type=file_type,
      )
-@@ -16568,6 +17236,13 @@ def analyze(
+@@ -16568,6 +17251,13 @@ def analyze(
                  existing.severity = sev
              continue
          evidence: dict[str, object] = {static_runner._VIEW_START_EVIDENCE: match_start}
@@ -9153,10 +9168,18 @@ index 0000000..f8a8c3e
 +if __name__ == "__main__":
 +    _child()
 diff --git a/src/skillspector/providers/chat_models.py b/src/skillspector/providers/chat_models.py
-index 75a7cbb..f84f9e2 100644
+index 75a7cbb..f7c11cd 100644
 --- a/src/skillspector/providers/chat_models.py
 +++ b/src/skillspector/providers/chat_models.py
-@@ -229,6 +229,17 @@ def create_openai_compatible_chat_model(
+@@ -17,6 +17,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import logging
+ from importlib import import_module
+ from urllib.parse import urlparse
+@@ -229,6 +230,17 @@ def create_openai_compatible_chat_model(
          model, include_seed=True, reasoning_effort=reasoning_effort
      )
      kwargs.update(sampling_parameters)
@@ -9175,17 +9198,20 @@ index 75a7cbb..f84f9e2 100644
      register_chat_model_controls(
          chat_model,
 diff --git a/src/skillspector/security_reconstruction.py b/src/skillspector/security_reconstruction.py
-index b188e6b..13833da 100644
+index b188e6b..ff8e70a 100644
 --- a/src/skillspector/security_reconstruction.py
 +++ b/src/skillspector/security_reconstruction.py
-@@ -964,6 +964,26 @@ def validated_json_string_spans(
+@@ -964,6 +964,34 @@ def validated_json_string_spans(
      return spans
  
  
 +def validated_inline_json_string_spans(
-+    text: str, check_runtime: Callable[[], None]
++    text: str,
++    check_runtime: Callable[[], None],
++    *,
++    incomplete: list[tuple[int, int]] | None = None,
 +) -> list[tuple[int, int]]:
-+    """Own quotes only inside a verbatim, complete JSON value in inline code."""
++    """Own complete JSON quotes and optionally retain the first incomplete object."""
 +    if '"' not in text or re.search(r'`[ \t\r\n]*[\[{"]', text) is None:
 +        return []
 +    from skillspector.markdown_tokens import MarkdownCodeSpanClosers
@@ -9199,6 +9225,11 @@ index b188e6b..13833da 100644
 +        body = text[start:end]
 +        if _validate_json_without_decoding(body, check_runtime):
 +            spans.extend((start + a, start + b) for a, b in _json_string_spans(body, check_runtime))
++        elif incomplete is not None and not incomplete and re.match(
++            r'[ \t\r\n]*\{[ \t\r\n]*"(?:[^"\\\r\n]|\\.)*"[ \t\r\n]*:', body
++        ):
++            # Inline code proves the body's bounds, not the JSON string roles.
++            incomplete.append((start, end))
 +    return spans
 +
 +
