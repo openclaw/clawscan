@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Upgrade the bundled SkillSpector scanner to v2.14.0 for complete-inspection reporting and dependency scan fixes. Preserve failed inspection evidence when the ledger reaches its byte limit.
+
 - Update the production contract test environments to pytest 9.0.3 with verified wheel hashes and exact package inventories.
 
 - Build the CLI with Go 1.27.5 for standard library security fixes, keeping the Go 1.27.1 source minimum. Update CodeQL Action to 4.39.7 for its token handling fix.
