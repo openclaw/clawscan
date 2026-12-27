@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
+import { latestGitHubReleaseCommit } from './update-runtime-tool-releases.mjs';
 
 const dockerfilePath = new URL('../docker/clawscan-runtime/Dockerfile', import.meta.url);
 
 const pins = [
   {
     arg: 'SKILLSPECTOR_REF',
-    latest: () => gitHead('https://github.com/NVIDIA/skillspector.git'),
+    latest: () => latestGitHubReleaseCommit('NVIDIA/skillspector'),
   },
   {
     arg: 'AIG_SKILL_SCAN_REF',
