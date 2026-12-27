@@ -112,6 +112,8 @@ def test_failure_omitted_by_byte_budget_survives_later_producers(monkeypatch):
         phase="static",
         path="nested/" + "文" * 1000 + ".md",
         analyzer_id="static_fixture",
+        reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
+        error_class="RuntimeError",
     )
     retained = state_module.merge_inspection_ledger([], [failed])
 

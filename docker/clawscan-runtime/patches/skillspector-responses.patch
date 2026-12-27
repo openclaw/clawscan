@@ -7471,10 +7471,18 @@ index 2af53f0..6523648 100644
              canonical_start = (
                  alternate_start
 diff --git a/src/skillspector/nodes/analyzers/static_runner.py b/src/skillspector/nodes/analyzers/static_runner.py
-index 9915656..4596d37 100644
+index 9915656..f08be54 100644
 --- a/src/skillspector/nodes/analyzers/static_runner.py
 +++ b/src/skillspector/nodes/analyzers/static_runner.py
-@@ -43,11 +43,14 @@ from skillspector.artifacts import (
+@@ -32,6 +32,7 @@ from bisect import bisect_right
+ from collections.abc import Callable, Iterator, Mapping
+ from contextvars import ContextVar
+ from dataclasses import dataclass, field, replace
++from functools import partial
+ from inspect import getattr_static
+ from itertools import chain
+ from types import MappingProxyType
+@@ -43,11 +44,14 @@ from skillspector.artifacts import (
      ArtifactDisposition,
      ContentKind,
      SecurityTextView,
@@ -7489,7 +7497,7 @@ index 9915656..4596d37 100644
  from skillspector.inspection_ledger import (
      MAX_FINDING_OUTPUT_RECORDS,
      UNSUPPORTED_PROSE_COMMAND_NOTICE,
-@@ -70,6 +73,7 @@ from skillspector.json_tokens import (
+@@ -70,6 +74,7 @@ from skillspector.json_tokens import (
      prepare_json_source,
  )
  from skillspector.logging_config import get_logger
@@ -7497,7 +7505,7 @@ index 9915656..4596d37 100644
  from skillspector.models import (
      AnalyzerFinding,
      Finding,
-@@ -79,6 +83,7 @@ from skillspector.models import (
+@@ -79,6 +84,7 @@ from skillspector.models import (
  )
  from skillspector.nodes.deduplicate import classification_metadata_key
  from skillspector.oms import project_oms_content
@@ -7505,7 +7513,7 @@ index 9915656..4596d37 100644
  from skillspector.python_ast import (
      MAX_PYTHON_AST_SOURCE_CHARS,
      ParsedPythonFile,
-@@ -1006,8 +1011,11 @@ _WindowSecurityViewBuilder = Callable[[str, Callable[[], None]], tuple[SecurityT
+@@ -1006,8 +1012,11 @@ _WindowSecurityViewBuilder = Callable[[str, Callable[[], None]], tuple[SecurityT
  _MAX_SHARED_WINDOW_OFFSET_BYTES = SECURITY_VIEW_WINDOW_CHARS * array("I").itemsize
  
  
@@ -7518,7 +7526,7 @@ index 9915656..4596d37 100644
      saved: tuple[str, tuple[SecurityTextView, ...]] | None = None
  
      def build(text: str, check_runtime: Callable[[], None]) -> tuple[SecurityTextView, ...]:
-@@ -1019,9 +1027,9 @@ def _share_single_window_security_views() -> _WindowSecurityViewBuilder:
+@@ -1019,9 +1028,9 @@ def _share_single_window_security_views() -> _WindowSecurityViewBuilder:
              if text == saved_text:
                  check_runtime()
                  return saved_views
@@ -7530,7 +7538,7 @@ index 9915656..4596d37 100644
          offset_bytes = sum(
              len(offsets) * offsets.itemsize
              for view in views
-@@ -3003,6 +3011,7 @@ def _scan_declared_marker_views(
+@@ -3003,6 +3012,7 @@ def _scan_declared_marker_views(
      parser_diagnostics: list[StaticParserDiagnostic] | None = None,
      python_import_bounds: PythonImportBounds | None = None,
      parser_file_type: str | None = None,
@@ -7538,7 +7546,7 @@ index 9915656..4596d37 100644
  ) -> tuple[list[Finding], bool, bool, _StaticResourceLimitError | None]:
      """Reconstruct marker payloads with directive-relative context windows."""
      findings: list[Finding] = []
-@@ -3059,37 +3068,40 @@ def _scan_declared_marker_views(
+@@ -3059,37 +3069,40 @@ def _scan_declared_marker_views(
      if parser_file_type is None and path.lower().endswith((".html", ".htm")):
          file_type = "html"
  
@@ -7608,7 +7616,7 @@ index 9915656..4596d37 100644
  
      for owned_start, raw_start in zip(owned_starts, raw_starts, strict=True):
          check_runtime()
-@@ -3125,7 +3137,7 @@ def _scan_declared_marker_views(
+@@ -3125,7 +3138,7 @@ def _scan_declared_marker_views(
          string_closer = (
              None
              if context_prefix
@@ -7617,7 +7625,7 @@ index 9915656..4596d37 100644
          )
          for full_view in full_views:
              full_view_limited = False
-@@ -3272,7 +3284,8 @@ def _scan_declared_marker_views(
+@@ -3272,7 +3285,8 @@ def _scan_declared_marker_views(
                                  marker_view,
                                  check_runtime,
                                  file_type=bounded_file_type,
@@ -7627,7 +7635,7 @@ index 9915656..4596d37 100644
                                  source_start=raw_start,
                                  diagnostics=parser_diagnostics,
                                  path=path,
-@@ -3312,6 +3325,8 @@ def _scan_all_views_detailed(
+@@ -3312,6 +3326,8 @@ def _scan_all_views_detailed(
      _oms_projected: bool = False,
      _parent_budget: _FindingBudget | None = None,
      python_import_bounds: PythonImportBounds | None = None,
@@ -7636,7 +7644,7 @@ index 9915656..4596d37 100644
  ) -> tuple[list[Finding], LedgerReason | None, dict[str, int | float]]:
      """Retain first parser evidence alongside every existing terminal scan result."""
      diagnostics: list[StaticParserDiagnostic] = []
-@@ -3350,6 +3365,8 @@ def _scan_all_views_detailed(
+@@ -3350,6 +3366,8 @@ def _scan_all_views_detailed(
              _oms_projected=_oms_projected,
              _parent_budget=_parent_budget,
              python_import_bounds=python_import_bounds,
@@ -7645,7 +7653,7 @@ index 9915656..4596d37 100644
              parser_diagnostics=diagnostics,
              inspection_notices=notices,
          )
-@@ -3378,6 +3395,8 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3378,6 +3396,8 @@ def _scan_all_views_with_parser_diagnostics(
      _oms_projected: bool = False,
      _parent_budget: _FindingBudget | None = None,
      python_import_bounds: PythonImportBounds | None = None,
@@ -7654,7 +7662,7 @@ index 9915656..4596d37 100644
      parser_diagnostics: list[StaticParserDiagnostic],
      inspection_notices: list[tuple[int, int]],
  ) -> tuple[list[Finding], LedgerReason | None, dict[str, int | float]]:
-@@ -3416,6 +3435,8 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3416,6 +3436,8 @@ def _scan_all_views_with_parser_diagnostics(
              started_at=started_at,
              python_source=False,
              _parent_budget=_parent_budget,
@@ -7663,7 +7671,7 @@ index 9915656..4596d37 100644
              python_import_bounds=python_import_bounds,
          )
          findings = [
-@@ -3454,7 +3475,50 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3454,7 +3476,50 @@ def _scan_all_views_with_parser_diagnostics(
                  "limit_seconds": runtime_limit,
              },
          )
@@ -7715,7 +7723,7 @@ index 9915656..4596d37 100644
      if projection is not None and projection.view.name != "raw":
          findings, reason, metrics = _scan_all_views_detailed(
              path,
-@@ -3468,6 +3532,8 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3468,6 +3533,8 @@ def _scan_all_views_with_parser_diagnostics(
              python_source=False,
              _parent_budget=_parent_budget,
              _oms_projected=True,
@@ -7724,29 +7732,30 @@ index 9915656..4596d37 100644
              python_import_bounds=python_import_bounds,
          )
          for finding in findings:
-@@ -3548,7 +3614,11 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3548,7 +3615,12 @@ def _scan_all_views_with_parser_diagnostics(
      raw_starts: tuple[int, ...] = ()
      source_context: _WindowSourceContext | None = None
      whole_artifact_window = False
 -    security_views_for_window: _WindowSecurityViewBuilder = security_text_views
 +
-+    def build_window_views(text: str, check_runtime: Callable[[], None]) -> tuple[SecurityTextView, ...]:
-+        return security_text_views(text, check_runtime=check_runtime, cache=security_view_cache)
-+
-+    security_views_for_window: _WindowSecurityViewBuilder = build_window_views
++    security_views_for_window: _WindowSecurityViewBuilder = (
++        security_text_views
++        if security_view_cache is None
++        else partial(security_text_views, cache=security_view_cache)
++    )
      prepared_analyses: dict[int, object] = {}
      prepared_sources: dict[int, object] = {}
      parser_analyses: dict[int, object] = {}
-@@ -3631,7 +3701,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3631,7 +3703,7 @@ def _scan_all_views_with_parser_diagnostics(
          )
          whole_artifact_window = len(content) <= SECURITY_VIEW_WINDOW_CHARS
          if whole_artifact_window and len(marker_owned_starts) == 1:
 -            security_views_for_window = _share_single_window_security_views()
-+            security_views_for_window = _share_single_window_security_views(build_window_views)
++            security_views_for_window = _share_single_window_security_views(security_views_for_window)
          raw_owned_starts = (
              (0,)
              if whole_artifact_window
-@@ -3675,6 +3745,11 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3675,6 +3747,11 @@ def _scan_all_views_with_parser_diagnostics(
                          content=content,
                          file_type=_infer_file_type(path),
                          check_runtime=finding_budget.check_runtime,
@@ -7758,7 +7767,7 @@ index 9915656..4596d37 100644
                      )
                      finding_budget.check_runtime()
                      notice_hook = getattr(prepared_analyses[id(module)], "inspection_notices", None)
-@@ -3745,6 +3820,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -3745,6 +3822,7 @@ def _scan_all_views_with_parser_diagnostics(
                  python_import_bounds=python_import_bounds,
                  limited_source_offsets=limited_source_offsets,
                  parser_file_type=parser_type_override,
@@ -7766,7 +7775,7 @@ index 9915656..4596d37 100644
              )
              bounded_parse_limited = bounded_parse_limited or marker_bounded_parse_limited
          except _StaticResourceLimitError as exc:
-@@ -4220,6 +4296,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4220,6 +4298,7 @@ def _scan_all_views_with_parser_diagnostics(
                      for full_view in security_text_views(
                          projection.text,
                          check_runtime=finding_budget.check_runtime,
@@ -7774,7 +7783,7 @@ index 9915656..4596d37 100644
                      ):
                          named_view = SecurityTextView(
                              f"{projection.name}-{full_view.name}",
-@@ -4285,6 +4362,7 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4285,6 +4364,7 @@ def _scan_all_views_with_parser_diagnostics(
                  full_views = security_text_views(
                      continuity.view.text,
                      check_runtime=finding_budget.check_runtime,
@@ -7782,7 +7791,7 @@ index 9915656..4596d37 100644
                  )
                  across_security_views = len(full_views) > 1
                  for full_view in full_views:
-@@ -4406,6 +4484,18 @@ def _scan_all_views_with_parser_diagnostics(
+@@ -4406,6 +4486,18 @@ def _scan_all_views_with_parser_diagnostics(
                      "source_end_offset": end,
                  },
              )
@@ -7801,7 +7810,7 @@ index 9915656..4596d37 100644
      return (
          deduplicated,
          (
-@@ -4701,6 +4791,7 @@ def run_static_patterns(
+@@ -4701,6 +4793,7 @@ def run_static_patterns(
              source_classification=source_classification,
              readable_binary=path in readable_binary_paths,
              source_cache=source_cache,
@@ -7809,7 +7818,7 @@ index 9915656..4596d37 100644
              python_import_bounds=python_import_bounds,
          )
          runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
-@@ -4924,6 +5015,7 @@ def run_static_patterns_with_ledger(
+@@ -4924,6 +5017,7 @@ def run_static_patterns_with_ledger(
                              or PythonSourceClassification.NON_PYTHON,
                              readable_binary=bool(artifact.get("readable_binary")),
                              source_cache=source_cache,
