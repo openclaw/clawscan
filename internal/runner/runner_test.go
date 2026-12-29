@@ -1039,6 +1039,22 @@ func TestBenchmarkCaseTargetKeepsArchivedDirectory(t *testing.T) {
 			files: map[string]string{"skill.md": "# Demo\n"},
 			kind:  targetKindSkill,
 		},
+		"lowercase skill with native plugin": {
+			files: map[string]string{"skill.md": "# Demo\n", "openclaw.plugin.json": plugin},
+			kind:  targetKindSkill,
+		},
+		"lowercase skill with plugin bundle": {
+			files: map[string]string{"skill.md": "# Demo\n", ".claude-plugin/plugin.json": `{"name":"demo"}`},
+			kind:  targetKindSkill,
+		},
+		"lowercase skill with invalid plugin": {
+			files: map[string]string{"skill.md": "# Demo\n", "openclaw.plugin.json": "{"},
+			kind:  targetKindSkill,
+		},
+		"plugin bundle path is a file": {
+			files: map[string]string{"SKILL.md": "# Demo\n", ".codex-plugin": "demo"},
+			kind:  targetKindSkill,
+		},
 		"lowercase skill with plugin bundles": {
 			files: map[string]string{"skill.md": "# Demo\n", ".claude-plugin/plugin.json": plugin, ".codex-plugin/plugin.json": plugin},
 			kind:  targetKindSkill,

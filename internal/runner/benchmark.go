@@ -710,7 +710,7 @@ func benchmarkCaseOptions(opts Options, target string) Options {
 	opts.Target = target
 	opts.Benchmark = nil
 	opts.OutputPath = ""
-	if _, err := resolveTargetForOptions(opts); errors.Is(err, errAmbiguousManifests) {
+	if isTemplate, _, err := templateTarget(target); err == nil && !isTemplate {
 		opts.TargetKind = targetKindSkill
 	}
 	return opts
