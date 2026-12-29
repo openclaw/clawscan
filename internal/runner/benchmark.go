@@ -701,13 +701,19 @@ func canonicalExpectedVerdict(verdict string) string {
 }
 
 func runBenchmarkTarget(opts Options, ctx RunContext, env map[string]string, now func() time.Time, target string) (Artifact, error) {
-	caseOpts := opts
-	caseOpts.Target = target
-	caseOpts.Benchmark = nil
-	caseOpts.OutputPath = ""
 	ctx.Env = env
 	ctx.Now = now
-	return Run(caseOpts, ctx)
+	return Run(benchmarkCaseOptions(opts, target), ctx)
+}
+
+func benchmarkCaseOptions(opts Options, target string) Options {
+	opts.Target = target
+	opts.Benchmark = nil
+	opts.OutputPath = ""
+	if _, err := resolveTargetForOptions(opts); errors.Is(err, errAmbiguousManifests) {
+		opts.TargetKind = targetKindSkill
+	}
+	return opts
 }
 
 func materializeOpenClawBenchmarkRowContext(ctx context.Context, root string, row OpenClawBenchmarkRow) (string, error) {
@@ -1136,7 +1142,7 @@ func materializeSkillTrustBenchArchiveRowContext(ctx context.Context, root strin
 	}
 	prefix := skillPath + "/"
 	foundAny := false
-	skillFile := ""
+	foundSkill := false
 	for _, file := range reader.File {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -1166,20 +1172,15 @@ func materializeSkillTrustBenchArchiveRowContext(ctx context.Context, root strin
 			return "", err
 		}
 		foundAny = true
-		if strings.EqualFold(rel, skillManifestName) && skillFile != skillManifestName {
-			skillFile = rel
+		if strings.EqualFold(filepath.ToSlash(rel), "SKILL.md") {
+			foundSkill = true
 		}
 	}
 	if !foundAny {
 		return "", fmt.Errorf("SkillTrustBench case not found in archive: %s", row.ID)
 	}
-	if skillFile == "" {
+	if !foundSkill {
 		return "", fmt.Errorf("SkillTrustBench case missing SKILL.md: %s", row.ID)
-	}
-	if skillFile != skillManifestName {
-		if err := os.Rename(filepath.Join(target, skillFile), filepath.Join(target, skillManifestName)); err != nil {
-			return "", err
-		}
 	}
 	return target, nil
 }

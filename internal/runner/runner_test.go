@@ -1027,28 +1027,39 @@ func TestMaterializeSkillTrustBenchArchiveRowExtractsOnlyRequestedCase(t *testin
 	}
 }
 
-func TestSkillTrustBenchTargetPreservesDirectoryClassification(t *testing.T) {
+func TestBenchmarkCaseTargetKeepsArchivedDirectory(t *testing.T) {
 	plugin := `{"id":"demo"}`
 	for name, test := range map[string]struct {
-		files   map[string]string
-		kind    string
-		wantErr string
+		files         map[string]string
+		kind          string
+		wantErr       string
+		caseSensitive bool
 	}{
+		"skill only": {
+			files: map[string]string{"skill.md": "# Demo\n"},
+			kind:  targetKindSkill,
+		},
 		"lowercase skill with plugin bundles": {
 			files: map[string]string{"skill.md": "# Demo\n", ".claude-plugin/plugin.json": plugin, ".codex-plugin/plugin.json": plugin},
+			kind:  targetKindSkill,
+		},
+		"both skill spellings": {
+			files:         map[string]string{"SKILL.md": "# Demo\n", "skill.md": "# Other\n", "openclaw.plugin.json": plugin},
+			kind:          targetKindSkill,
+			caseSensitive: true,
+		},
+		"skill directory beside lowercase skill": {
+			files:         map[string]string{"skill.md": "# Demo\n", "SKILL.md/file": "demo"},
+			kind:          targetKindSkill,
+			caseSensitive: true,
+		},
+		"plugin manifest directory": {
+			files: map[string]string{"SKILL.md": "# Demo\n", "run.sh": "true\n", ".codex-plugin/plugin.json/file": "demo"},
 			kind:  targetKindSkill,
 		},
 		"template": {
 			files: map[string]string{"SKILL.md": "# Demo\n", "openclaw.plugin.json": plugin, "CLAW.md": "# Demo\n", "package.json": `{"openclaw":{"template":"CLAW.md"}}`},
 			kind:  targetKindTemplate,
-		},
-		"both skill spellings": {
-			files: map[string]string{"SKILL.md": "# Demo\n", "skill.md": "# Other\n", "openclaw.plugin.json": plugin},
-			kind:  targetKindSkill,
-		},
-		"plugin manifest directory": {
-			files:   map[string]string{"SKILL.md": "# Demo\n", "run.sh": "true\n", ".codex-plugin/plugin.json/file": "demo"},
-			wantErr: errAmbiguousManifests.Error(),
 		},
 		"invalid template selector": {
 			files:   map[string]string{"SKILL.md": "# Demo\n", "openclaw.plugin.json": plugin, "package.json": `{"openclaw":{"template":"../CLAW.md"}}`},
@@ -1056,7 +1067,7 @@ func TestSkillTrustBenchTargetPreservesDirectoryClassification(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if name == "both skill spellings" && runtime.GOOS != "linux" {
+			if test.caseSensitive && runtime.GOOS != "linux" {
 				t.Skip("requires a case-sensitive filesystem")
 			}
 			dir := t.TempDir()
@@ -1070,7 +1081,7 @@ func TestSkillTrustBenchTargetPreservesDirectoryClassification(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resolved, err := resolveTarget(skillTrustBenchTarget(target))
+			resolved, err := resolveTargetForOptions(benchmarkCaseOptions(Options{}, target))
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("err = %v", err)
@@ -1080,8 +1091,10 @@ func TestSkillTrustBenchTargetPreservesDirectoryClassification(t *testing.T) {
 			if err != nil || resolved.kind != test.kind || resolved.resolvedPath != target {
 				t.Fatalf("resolved = %#v err = %v", resolved, err)
 			}
-			if skill, err := os.ReadFile(filepath.Join(target, "SKILL.md")); err != nil || string(skill) != "# Demo\n" {
-				t.Fatalf("SKILL.md = %q err = %v", skill, err)
+			for file, want := range test.files {
+				if content, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(file))); err != nil || string(content) != want {
+					t.Fatalf("%s = %q err = %v", file, content, err)
+				}
 			}
 		})
 	}

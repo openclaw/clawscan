@@ -2,10 +2,8 @@ package runner
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -280,24 +278,8 @@ func (adapter skillTrustBenchBenchmarkAdapter) RunCases(opts Options, ctx RunCon
 		cases = append(cases, BenchmarkCase{ID: row.ID, SkillSlug: row.ID, SkillVersion: skillTrustBenchVersion, Expected: expected, Run: unstartedBenchmarkRun(opts, env)})
 	}
 	return runPreparedBenchmarkCases(opts, ctx, env, now, cases, func(dir string, index int) (string, error) {
-		target, err := client.MaterializeSkillTrustBenchRow(dir, rows[index])
-		if err != nil {
-			return "", err
-		}
-		return skillTrustBenchTarget(target), nil
+		return client.MaterializeSkillTrustBenchRow(dir, rows[index])
 	})
-}
-
-func skillTrustBenchTarget(dir string) string {
-	ambiguous, err := resolveTarget(dir)
-	if !errors.Is(err, errAmbiguousManifests) {
-		return dir
-	}
-	skill := filepath.Join(dir, skillManifestName)
-	if selected, err := resolveTarget(skill); err != nil || selected.resolvedPath != ambiguous.resolvedPath {
-		return dir
-	}
-	return skill
 }
 
 func selectSkillTrustBenchRows(rows []SkillTrustBenchRow, ids []string, split string) ([]SkillTrustBenchRow, error) {
