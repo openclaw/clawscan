@@ -83,6 +83,8 @@ func isBundleManifestDirectory(name string) bool {
 	return false
 }
 
+var errAmbiguousManifests = errors.New("point Clawscan directly at the desired manifest")
+
 func hasBundleManifest(directory string) bool {
 	for _, parent := range bundleManifestDirectories {
 		info, err := os.Lstat(filepath.Join(directory, parent))
@@ -271,7 +273,7 @@ func classifyLocalTarget(resolvedPath string, input string) (kind string, id str
 			return "", "", err
 		}
 		if len(bundles) > 1 || (len(bundles) > 0 && (hasPlugin || hasSkill)) {
-			return "", "", fmt.Errorf("target %s has ambiguous plugin manifests; point Clawscan directly at the desired manifest", displayTargetInput(input))
+			return "", "", fmt.Errorf("target %s has ambiguous plugin manifests; %w", displayTargetInput(input), errAmbiguousManifests)
 		}
 		if len(bundles) == 1 {
 			id, err := readBundlePluginID(dir, bundles[0])
@@ -285,7 +287,7 @@ func classifyLocalTarget(resolvedPath string, input string) (kind string, id str
 		return targetKindSkill, "", nil
 	}
 	if hasSkill && !explicitPluginManifest {
-		return "", "", fmt.Errorf("target %s contains both %s and %s; point Clawscan directly at the desired manifest", displayTargetInput(input), skillManifestName, pluginManifestName)
+		return "", "", fmt.Errorf("target %s contains both %s and %s; %w", displayTargetInput(input), skillManifestName, pluginManifestName, errAmbiguousManifests)
 	}
 	id, err = readPluginID(filepath.Join(dir, pluginManifestName))
 	if err != nil {

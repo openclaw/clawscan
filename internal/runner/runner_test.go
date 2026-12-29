@@ -1027,6 +1027,66 @@ func TestMaterializeSkillTrustBenchArchiveRowExtractsOnlyRequestedCase(t *testin
 	}
 }
 
+func TestSkillTrustBenchTargetPreservesDirectoryClassification(t *testing.T) {
+	plugin := `{"id":"demo"}`
+	for name, test := range map[string]struct {
+		files   map[string]string
+		kind    string
+		wantErr string
+	}{
+		"lowercase skill with plugin bundles": {
+			files: map[string]string{"skill.md": "# Demo\n", ".claude-plugin/plugin.json": plugin, ".codex-plugin/plugin.json": plugin},
+			kind:  targetKindSkill,
+		},
+		"template": {
+			files: map[string]string{"SKILL.md": "# Demo\n", "openclaw.plugin.json": plugin, "CLAW.md": "# Demo\n", "package.json": `{"openclaw":{"template":"CLAW.md"}}`},
+			kind:  targetKindTemplate,
+		},
+		"both skill spellings": {
+			files: map[string]string{"SKILL.md": "# Demo\n", "skill.md": "# Other\n", "openclaw.plugin.json": plugin},
+			kind:  targetKindSkill,
+		},
+		"plugin manifest directory": {
+			files:   map[string]string{"SKILL.md": "# Demo\n", "run.sh": "true\n", ".codex-plugin/plugin.json/file": "demo"},
+			wantErr: errAmbiguousManifests.Error(),
+		},
+		"invalid template selector": {
+			files:   map[string]string{"SKILL.md": "# Demo\n", "openclaw.plugin.json": plugin, "package.json": `{"openclaw":{"template":"../CLAW.md"}}`},
+			wantErr: "openclaw.template must select",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "both skill spellings" && runtime.GOOS != "linux" {
+				t.Skip("requires a case-sensitive filesystem")
+			}
+			dir := t.TempDir()
+			archivePath := filepath.Join(dir, "skilltrustbench.zip")
+			files := map[string]string{}
+			for file, content := range test.files {
+				files["benchmark_full_v1.0/case_1/"+file] = content
+			}
+			writeZipFixture(t, archivePath, files)
+			target, err := materializeSkillTrustBenchArchiveRow(dir, SkillTrustBenchRow{ID: "case_1"}, archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := resolveTarget(skillTrustBenchTarget(target))
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("err = %v", err)
+				}
+				return
+			}
+			if err != nil || resolved.kind != test.kind || resolved.resolvedPath != target {
+				t.Fatalf("resolved = %#v err = %v", resolved, err)
+			}
+			if skill, err := os.ReadFile(filepath.Join(target, "SKILL.md")); err != nil || string(skill) != "# Demo\n" {
+				t.Fatalf("SKILL.md = %q err = %v", skill, err)
+			}
+		})
+	}
+}
+
 func TestMaterializeSkillTrustBenchArchiveRowRejectsUnsafeSkillPath(t *testing.T) {
 	_, err := materializeSkillTrustBenchArchiveRow(t.TempDir(), SkillTrustBenchRow{
 		ID:        "case_04866",

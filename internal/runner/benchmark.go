@@ -1136,7 +1136,7 @@ func materializeSkillTrustBenchArchiveRowContext(ctx context.Context, root strin
 	}
 	prefix := skillPath + "/"
 	foundAny := false
-	foundSkill := false
+	skillFile := ""
 	for _, file := range reader.File {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -1166,15 +1166,20 @@ func materializeSkillTrustBenchArchiveRowContext(ctx context.Context, root strin
 			return "", err
 		}
 		foundAny = true
-		if strings.EqualFold(filepath.ToSlash(rel), "SKILL.md") {
-			foundSkill = true
+		if strings.EqualFold(rel, skillManifestName) && skillFile != skillManifestName {
+			skillFile = rel
 		}
 	}
 	if !foundAny {
 		return "", fmt.Errorf("SkillTrustBench case not found in archive: %s", row.ID)
 	}
-	if !foundSkill {
+	if skillFile == "" {
 		return "", fmt.Errorf("SkillTrustBench case missing SKILL.md: %s", row.ID)
+	}
+	if skillFile != skillManifestName {
+		if err := os.Rename(filepath.Join(target, skillFile), filepath.Join(target, skillManifestName)); err != nil {
+			return "", err
+		}
 	}
 	return target, nil
 }

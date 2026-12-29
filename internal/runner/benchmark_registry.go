@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -287,15 +288,16 @@ func (adapter skillTrustBenchBenchmarkAdapter) RunCases(opts Options, ctx RunCon
 	})
 }
 
-// skillTrustBenchTarget selects SKILL.md when a case also ships plugin
-// manifests. Every SkillTrustBench case is a skill, so the layout is not
-// ambiguous here, and target resolution still scans the whole directory.
 func skillTrustBenchTarget(dir string) string {
-	skill := filepath.Join(dir, skillManifestName)
-	if regularManifestExists(skill) && (regularManifestExists(filepath.Join(dir, pluginManifestName)) || hasBundleManifest(dir)) {
-		return skill
+	ambiguous, err := resolveTarget(dir)
+	if !errors.Is(err, errAmbiguousManifests) {
+		return dir
 	}
-	return dir
+	skill := filepath.Join(dir, skillManifestName)
+	if selected, err := resolveTarget(skill); err != nil || selected.resolvedPath != ambiguous.resolvedPath {
+		return dir
+	}
+	return skill
 }
 
 func selectSkillTrustBenchRows(rows []SkillTrustBenchRow, ids []string, split string) ([]SkillTrustBenchRow, error) {

@@ -119,7 +119,6 @@ func TestBenchmarkCLISkillTrustBenchDualManifest(t *testing.T) {
 			t.Setenv("XDG_CACHE_HOME", root)
 			installGeneratedBenchmarkHTTP(t, manifests...)
 			config := filepath.Join(root, "config.yml")
-			// Reading SKILL.md below the target fails if the scan is narrowed to that file.
 			writeFile(t, config, "version: 1\nprofiles:\n  inert:\n    sandbox:\n      mode: off\n    scanners:\n      - id: generated\n        targets: [skill]\n        command: test -f {{target}}/SKILL.md && printf '{\"verdict\":\"clean\"}'\n")
 			var runErr error
 			stdout := captureStdout(t, func() {
