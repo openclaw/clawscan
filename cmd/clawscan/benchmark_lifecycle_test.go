@@ -24,10 +24,19 @@ func (transport inertBenchmarkTransport) RoundTrip(request *http.Request) (*http
 	return transport(request)
 }
 
-func installGeneratedBenchmarkHTTP(t *testing.T) {
+func installGeneratedBenchmarkHTTP(t *testing.T, firstCaseManifests ...string) {
 	t.Helper()
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
+	for _, name := range firstCaseManifests {
+		file, err := writer.Create("benchmark_full_v1.0/first/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(file, `{"id":"demo","name":"demo"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, id := range []string{"first", "second", "third"} {
 		file, err := writer.Create("benchmark_full_v1.0/" + id + "/SKILL.md")
 		if err != nil {
@@ -90,6 +99,44 @@ func TestBenchmarkCLIEmitsCanceledPriorCaseEvidence(t *testing.T) {
 			stored, err := os.ReadFile(output)
 			if err != nil || !bytes.Equal(stored, []byte(stdout)) {
 				t.Fatalf("stdout and disk partial artifacts differ: %v", err)
+			}
+		})
+	}
+}
+
+func TestBenchmarkCLISkillTrustBenchDualManifest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX inert command")
+	}
+	for name, manifests := range map[string][]string{
+		"native plugin":  {"openclaw.plugin.json"},
+		"plugin bundle":  {".claude-plugin/plugin.json"},
+		"plugin bundles": {".claude-plugin/plugin.json", ".codex-plugin/plugin.json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			t.Setenv("XDG_CACHE_HOME", root)
+			installGeneratedBenchmarkHTTP(t, manifests...)
+			config := filepath.Join(root, "config.yml")
+			// Reading SKILL.md below the target fails if the scan is narrowed to that file.
+			writeFile(t, config, "version: 1\nprofiles:\n  inert:\n    sandbox:\n      mode: off\n    scanners:\n      - id: generated\n        targets: [skill]\n        command: test -f {{target}}/SKILL.md && printf '{\"verdict\":\"clean\"}'\n")
+			var runErr error
+			stdout := captureStdout(t, func() {
+				runErr = run([]string{"benchmark", "SkillTrustBench", "--config", config, "--profile", "inert", "--json"}, []string{"PATH=" + os.Getenv("PATH")})
+			})
+			if runErr != nil {
+				t.Fatalf("mixed-manifest case stopped the benchmark: %v", runErr)
+			}
+			var artifact runner.BenchmarkArtifact
+			if err := json.Unmarshal([]byte(stdout), &artifact); err != nil || len(artifact.Cases) != 3 {
+				t.Fatalf("err=%v cases=%d", err, len(artifact.Cases))
+			}
+			for _, benchmarkCase := range artifact.Cases {
+				scan := benchmarkCase.Run
+				if !scan.Complete || scan.Target.Kind != "skill" || scan.Scanners["generated"].Status != "completed" {
+					t.Fatalf("case %s: complete=%v kind=%q scanner=%+v", benchmarkCase.ID, scan.Complete, scan.Target.Kind, scan.Scanners["generated"])
+				}
 			}
 		})
 	}

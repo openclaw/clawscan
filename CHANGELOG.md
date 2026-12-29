@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- SkillTrustBench runs no longer stop at a case that ships both `SKILL.md` and a plugin manifest. The benchmark scans it as a skill, with its companion files, and continues to later cases (#242).
+
 - Update the production contract test environments to pytest 9.0.3 with verified wheel hashes and exact package inventories.
 
 - Build the CLI with Go 1.27.5 for standard library security fixes, keeping the Go 1.27.1 source minimum. Update CodeQL Action to 4.39.7 for its token handling fix.
