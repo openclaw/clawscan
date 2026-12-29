@@ -17,8 +17,10 @@ from an up-to-date [agent-skills checkout](https://github.com/openclaw/agent-ski
 Update an unpinned checkout or clone a fresh copy if `scripts/install-skills.cjs`
 is missing. On Windows, add `--mode copy` if directory symlinks are unavailable.
 
-For a checkout pinned to a release, follow the
-[pinned source instructions](https://github.com/openclaw/agent-skills/blob/main/docs/RELEASING.md#installing-a-pinned-source).
+For a checkout pinned to a release, use the
+[pinned source instructions](https://github.com/openclaw/agent-skills/blob/main/docs/RELEASING.md#installing-a-pinned-source)
+to install the skill. Read `skills/autoreview/SKILL.md` in that checkout for its
+runtime requirements.
 
 Run the shared `scripts/autoreview` helper with Python from the repository being
 reviewed, preserving its working directory. Follow this repository's review
