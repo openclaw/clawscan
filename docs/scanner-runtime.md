@@ -97,6 +97,16 @@ without a reasoning-effort or service-tier control and receives the model and
 endpoint as explicit `-m`/`-u` flags. Only the top-level package is pinned; its
 dependencies resolve at build time.
 
+Exhausted AIG MCP model-request retries now raise a terminal error rather than
+returning placeholder assistant text. This applies during the audit, history
+compaction, and final report generation, including repeated empty responses.
+The existing retry budget and backoff remain unchanged, so transient failures
+can still recover within that budget. A terminal failure exits the upstream CLI
+unsuccessfully without publishing a completion SARIF. ClawScan's independent
+incomplete-audit rejection remains in place. This does not repair provider
+availability or iteration exhaustion; consumers need a rebuilt runtime image
+for the request-failure propagation fix.
+
 The release already contains the [shared discovery limiter](https://github.com/NVIDIA/SkillSpector/pull/856),
 [lazy workflow startup](https://github.com/NVIDIA/SkillSpector/pull/972), and
 [serialized request budgeting](https://github.com/NVIDIA/SkillSpector/pull/980).

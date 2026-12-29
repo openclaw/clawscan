@@ -213,3 +213,76 @@ def test_full_chunks_stay_whole_in_history(plugin):
         result = call(name, args, context)
         assert len(result) < _MAX_HISTORY_TOOL_RESULT_CHARS, (name, len(result))
     assert "END_OF_CHUNK" in result
+
+
+@pytest.mark.parametrize("phase", ["audit", "report"])
+@pytest.mark.parametrize("failure", ["timeout", "empty"])
+def test_exhausted_llm_requests_abort_cli_without_sarif(tmp_path, phase, failure):
+    result, output, calls = run_scripted_llm_cli(tmp_path, phase, failure)
+    assert result.returncode != 0, result.stderr
+    assert not output.exists(), "an incomplete audit must not publish SARIF"
+    assert calls == (5 if failure == "timeout" else 6) + (phase == "report")
+
+
+def test_transient_llm_requests_recover_with_existing_retry_budget(tmp_path):
+    result, output, calls = run_scripted_llm_cli(tmp_path, "audit", "recover")
+    assert result.returncode == 0, result.stderr
+    import json
+
+    sarif = json.loads(output.read_text())
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["results"] == []
+    assert calls == 4  # two failed requests, finish, final report
+
+
+def run_scripted_llm_cli(tmp_path, phase, failure):
+    """Real CLI/audit/retry stack; only the network response and sleeps are fake."""
+    import os
+    import sys
+
+    repo = tmp_path / "plugin"
+    repo.mkdir()
+    (repo / "index.js").write_text("export {};\n")
+    output = tmp_path / "result.sarif.json"
+    counter = tmp_path / "calls"
+    script = r"""
+import sys
+from pathlib import Path
+import httpx
+import openai
+import mcp_scan.utils.llm as module
+from mcp_scan.main import cli
+
+phase, failure, counter = sys.argv[1:4]
+sys.argv = ["aig-mcp-scan", *sys.argv[4:]]
+calls = 0
+failed = 0
+finished = False
+def response(self, messages):
+    global calls, failed, finished
+    calls += 1
+    Path(counter).write_text(str(calls))
+    if phase == "report" and not finished:
+        finished = True
+        return '<function=finish><parameter=content>Fixture audit done</parameter></function>', None
+    limit = 2 if failure == "recover" else (5 if failure == "timeout" else 6)
+    if failed < limit:
+        failed += 1
+        if failure == "empty":
+            return "", None
+        raise openai.APITimeoutError(request=httpx.Request("POST", "https://fixture.invalid"))
+    if not finished:
+        finished = True
+        return '<function=finish><parameter=content>Fixture audit done</parameter></function>', None
+    return "<empty>Fixture has no findings</empty>", None
+module.LLM.chat_stream = response
+module.time.sleep = lambda _: None
+cli()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, phase, failure, str(counter),
+         "--repo", str(repo), "--language", "en", "--output", str(output)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={"PATH": os.environ.get("PATH", ""), "LLM_API_KEY": "fixture-not-a-key"},
+    )
+    return result, output, int(counter.read_text())

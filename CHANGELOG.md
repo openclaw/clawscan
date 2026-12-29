@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fail AIG MCP audits immediately after model-request retries are exhausted instead of allowing placeholder error text to become a completed SARIF report. Preserve transient retry recovery and incomplete-audit rejection.
+
 - Update the production contract test environments to pytest 9.0.3 with verified wheel hashes and exact package inventories.
 
 - Build the CLI with Go 1.27.5 for standard library security fixes, keeping the Go 1.27.1 source minimum. Update CodeQL Action to 4.39.7 for its token handling fix.
