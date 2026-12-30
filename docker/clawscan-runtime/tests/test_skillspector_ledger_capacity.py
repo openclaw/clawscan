@@ -102,3 +102,27 @@ def test_ascii_array_framing_cannot_exceed_byte_budget(monkeypatch):
     assert _size(retained) <= record_bytes
     assert retained[-1]["reason_code"] == LedgerReason.OUTPUT_LIMIT
     assert retained[-1]["observed_bytes"] >= _size(rows)
+
+
+
+def test_failure_omitted_by_byte_budget_survives_later_producers(monkeypatch):
+    monkeypatch.setattr(state_module, "MAX_INSPECTION_LEDGER_BYTES", 1024)
+    failed = ledger_event(
+        outcome=LedgerOutcome.FAILED,
+        phase="static",
+        path="nested/" + "文" * 1000 + ".md",
+        analyzer_id="static_fixture",
+        reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
+        error_class="RuntimeError",
+    )
+    retained = state_module.merge_inspection_ledger([], [failed])
+
+    assert len(retained) == 1
+    assert retained[0]["outcome"] == LedgerOutcome.FAILED
+    assert retained[0]["reason_code"] == LedgerReason.OUTPUT_LIMIT
+
+    retained = state_module.merge_inspection_ledger(retained, [_event("later.md")])
+
+    assert retained[0]["outcome"] == LedgerOutcome.FAILED
+    assert retained[0]["observed_records"] == 2
+    assert _size(retained) <= 1024
