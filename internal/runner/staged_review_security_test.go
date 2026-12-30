@@ -155,13 +155,13 @@ func TestStagedReviewCallsAreBounded(t *testing.T) {
 	})
 }
 
-// blockingReviewer fails chunk 1 with an incomplete review and blocks every
-// other review until it is cancelled.
 type blockingReviewer struct {
-	t         *testing.T
-	mutex     sync.Mutex
-	cancelled int
-	started   int
+	t            *testing.T
+	mutex        sync.Mutex
+	cancelled    int
+	started      map[int]struct{}
+	failingChunk int
+	slotsFilled  chan struct{}
 }
 
 func (fake *blockingReviewer) Run(string, []string, string, time.Duration) (CommandOutput, error) {
@@ -179,10 +179,24 @@ func (fake *blockingReviewer) RunContext(ctx context.Context, _ string, args []s
 		fake.t.Fatal(err)
 	}
 	fake.mutex.Lock()
-	fake.started++
+	if fake.failingChunk == 0 {
+		fake.failingChunk = chunk.Chunk.Index
+	}
+	failing := chunk.Chunk.Index == fake.failingChunk
+	if _, started := fake.started[chunk.Chunk.Index]; !started {
+		fake.started[chunk.Chunk.Index] = struct{}{}
+		if len(fake.started) == maxConcurrentStagedReviews {
+			close(fake.slotsFilled)
+		}
+	}
 	fake.mutex.Unlock()
-	if chunk.Chunk.Index == 1 {
-		return CommandOutput{Stdout: `{"items":[],"cross_item_concerns":[]}`, Started: boolPointer(true)}, nil
+	if failing {
+		select {
+		case <-fake.slotsFilled:
+			return CommandOutput{Stdout: `{"items":[],"cross_item_concerns":[]}`, Started: boolPointer(true)}, nil
+		case <-ctx.Done():
+			return CommandOutput{Started: boolPointer(true)}, ctx.Err()
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -197,32 +211,32 @@ func (fake *blockingReviewer) RunContext(ctx context.Context, _ string, args []s
 }
 
 func TestFirstFailedChunkCancelsSiblingReviews(t *testing.T) {
-	fake := &blockingReviewer{t: t}
+	fake := &blockingReviewer{t: t, started: make(map[int]struct{}), slotsFilled: make(chan struct{})}
 	opts := clawhubStagedOptions(t)
 	// More chunks than the four that run at once.
 	opts.StagedReview.MaxItemsPerChunk = 160
 	started := time.Now()
 	result, err := RunJudge(opts, largeArtifact(t, 1120, 7), fake, time.Minute, nil, SandboxModeOff)
-	if err != nil || result.Status != "failed" || result.ErrorCode != JudgeErrorStagedReviewIncomplete || !strings.Contains(result.Error, "chunk 1 of") {
+	failedLabel := fmt.Sprintf("chunk %d of", fake.failingChunk)
+	if err != nil || result.Status != "failed" || result.Review == nil ||
+		result.ErrorCode != JudgeErrorStagedReviewIncomplete || !strings.Contains(result.Error, failedLabel) {
 		t.Fatalf("result = %+v, err = %v", result, err)
 	}
-	if time.Since(started) > 10*time.Second || fake.cancelled == 0 {
+	if time.Since(started) > 10*time.Second || fake.cancelled != maxConcurrentStagedReviews-1 {
 		t.Fatalf("siblings were not cancelled promptly (cancelled %d)", fake.cancelled)
 	}
-	for _, chunk := range result.Review.Chunks[1:] {
-		if chunk.Status != "cancelled" {
-			t.Fatalf("chunk %d status = %q", chunk.Index, chunk.Status)
-		}
-	}
-	// Queued chunks never started.
 	notStarted := 0
 	for _, chunk := range result.Review.Chunks {
+		if chunk.Index != fake.failingChunk && chunk.Status != "cancelled" {
+			t.Fatalf("sibling chunk %d status = %q", chunk.Index, chunk.Status)
+		}
 		if chunk.Attempts == 0 && strings.Contains(chunk.Error, "not started") {
 			notStarted++
 		}
 	}
-	if len(result.Review.Chunks) <= maxConcurrentStagedReviews || notStarted == 0 || fake.started >= 1+len(result.Review.Chunks) {
-		t.Fatalf("chunks = %d, not started = %d, started calls = %d", len(result.Review.Chunks), notStarted, fake.started)
+	if len(result.Review.Chunks) <= maxConcurrentStagedReviews || len(fake.started) != maxConcurrentStagedReviews ||
+		notStarted != len(result.Review.Chunks)-maxConcurrentStagedReviews {
+		t.Fatalf("chunks = %d, not started = %d, started chunks = %d", len(result.Review.Chunks), notStarted, len(fake.started))
 	}
 }
 
