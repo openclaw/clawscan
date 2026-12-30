@@ -344,6 +344,7 @@
         "mode": {
           "enum": [
             "docker",
+            "apple",
             "off"
           ]
         },

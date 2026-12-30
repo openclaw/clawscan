@@ -2135,3 +2135,23 @@ func TestClawHubProfileAttachesPluginOnlyScannerResults(t *testing.T) {
 		t.Fatalf("explicit --scanner must still reject other results: %v", err)
 	}
 }
+
+func TestResolveArgsSupportsAppleSandboxConfig(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, ".clawscan.yml")
+	writeFile(t, config, `version: 1
+sandbox:
+  mode: apple
+profiles:
+  review:
+    scanners: [agentverus]
+`)
+	opts, err := ResolveArgs([]string{"./skill", "--profile", "review", "--discover-config"}, dir)
+	if err != nil || opts.Sandbox.Mode != runner.SandboxModeApple {
+		t.Fatalf("Apple profile selection: mode=%q err=%v", opts.Sandbox.Mode, err)
+	}
+	opts, err = ResolveArgs([]string{"./skill", "--profile", "review", "--discover-config", "--sandbox", "docker"}, dir)
+	if err != nil || opts.Sandbox.Mode != runner.SandboxModeDocker {
+		t.Fatalf("explicit CLI selection must win: mode=%q err=%v", opts.Sandbox.Mode, err)
+	}
+}

@@ -3,7 +3,7 @@ package runner
 func (runner ExternalScannerRunner) runSnyk(target string, startedAt string) (ScannerResult, error) {
 	command := "uvx"
 	args := []string{"snyk-agent-scan@latest", "scan", "--json", "--no-bootstrap", "--skills", target}
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		command = "snyk-agent-scan"
 		args = []string{"scan", "--json", "--no-bootstrap", "--skills", target}
 	}

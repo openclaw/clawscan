@@ -138,6 +138,7 @@ type RunContext struct {
 	CommandRunner       CommandRunner
 	HostCommandRunner   CommandRunner
 	DockerAvailability  func() error
+	AppleAvailability   func() error
 	ScannerRunner       ScannerRunner
 	SkillSpectorCommand []string
 	BenchmarkClient     BenchmarkClient
@@ -1712,7 +1713,7 @@ func runHarnessAttemptInputs(ctx context.Context, kind harnessKind, commandTempl
 }
 
 func judgeSandboxMode(outerSandboxMode string) string {
-	if outerSandboxMode == SandboxModeDocker {
+	if containerSandbox(outerSandboxMode) {
 		return "danger-full-access"
 	}
 	return "read-only"
@@ -2402,7 +2403,7 @@ func (runner ExternalScannerRunner) runJSONStdout(command string, args []string,
 func (runner ExternalScannerRunner) runAgentVerus(target string, startedAt string) (ScannerResult, error) {
 	command := "npx"
 	args := []string{"--yes", "agentverus-scanner", "scan", target, "--json"}
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		command = "agentverus-scanner"
 		args = []string{"scan", target, "--json"}
 	}
@@ -2413,7 +2414,7 @@ func (runner ExternalScannerRunner) runSkillSpector(target string, startedAt str
 	defaultSkillSpectorOpenAIProvider(runner.Env)
 	commandParts := runner.SkillSpectorCommand
 	if len(commandParts) == 0 {
-		if runner.SandboxMode == SandboxModeDocker {
+		if containerSandbox(runner.SandboxMode) {
 			commandParts = []string{"skillspector"}
 		} else {
 			commandParts = discoverSkillSpectorCommand()
@@ -2425,7 +2426,7 @@ func (runner ExternalScannerRunner) runSkillSpector(target string, startedAt str
 	if !skillSpectorLLMEnabled(runner.Env) {
 		args = append(args, "--no-llm")
 	}
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		// SkillSpector publishes files privately as the container user. Consume
 		// its JSON stdout so a non-root caller need not read root-owned output.
 		result := runner.runJSONStdout(command, args, startedAt, "SkillSpector", "SkillSpector scanner returned invalid JSON")

@@ -3,7 +3,7 @@ package runner
 func (runner ExternalScannerRunner) runSocket(target string, startedAt string) (ScannerResult, error) {
 	command := "npx"
 	args := []string{"--yes", "socket", "scan", "create", "--no-banner", "--no-spinner", "--no-interactive", "--json", target}
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		command = "socket"
 		args = []string{"scan", "create", "--no-banner", "--no-spinner", "--no-interactive", "--json", target}
 	}

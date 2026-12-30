@@ -43,7 +43,7 @@ func TestRunCommandPrintsHelp(t *testing.T) {
 		"--offset <n>",
 		"--predictions-output <path>",
 		"clawscan-results/artifact.json",
-		"--sandbox <docker|off>",
+		"--sandbox <docker|apple|off>",
 		"--sandbox-image <image>",
 		"--sandbox-env <name>",
 		"ghcr.io/openclaw/clawscan-runtime:latest",

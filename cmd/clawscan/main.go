@@ -804,10 +804,10 @@ Core flags:
   --judge <cmd>               Optional external judge harness command.
   --overview <cmd>            Optional overview command that summarizes a completed judge verdict.
   --no-overview               Skip the selected profile's overview step for this run.
-  --sandbox <docker|off>      Command sandbox mode. Defaults to docker.
-  --sandbox-image <image>     Docker runtime image. Defaults to %s or CLAWSCAN_SANDBOX_IMAGE.
-  --sandbox-env <name>        Allow an env var through the Docker sandbox. Repeat for multiple vars.
-  --sandbox-mount <path[:rw]>  Bind-mount a host path into the Docker sandbox (read-only; append :rw for writable). Repeat for multiple.
+  --sandbox <docker|apple|off> Command sandbox mode. Defaults to docker.
+  --sandbox-image <image>     Container runtime image. Defaults to %s or CLAWSCAN_SANDBOX_IMAGE.
+  --sandbox-env <name>        Allow an env var through the container sandbox. Repeat for multiple vars.
+  --sandbox-mount <path[:rw]>  Bind-mount a host path into the container sandbox (read-only; append :rw for writable). Repeat for multiple.
 
 OpenClaw install policy:
   openclaw-install-policy     Read an OpenClaw security.installPolicy request from stdin and

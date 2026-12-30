@@ -14,13 +14,13 @@ import "strings"
 // Executing skill code is fail-closed on relyable's side: without an explicit
 // disposable-host acknowledgement it runs nothing (the self_spec lane reports
 // UNJUDGEABLE_NO_SANDBOX per tool; the exogenous and cold lanes record a no-ack
-// degrade reason). The Docker sandbox is that acknowledgement,
+// degrade reason). A container sandbox is that acknowledgement,
 // so --allow-host-exec is passed only in sandbox mode; with the sandbox off,
 // operators can opt in themselves via RELYABLE_SCAN_ALLOW_HOST_EXEC=1.
 func (runner ExternalScannerRunner) runRelyable(target string, startedAt string) (ScannerResult, error) {
 	command := "relyable-scan"
 	args := []string{target, "--json"}
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		args = append(args, "--allow-host-exec")
 	}
 	result := runner.runJSONStdout(command, args, startedAt, "Relyable", "Relyable scanner returned invalid JSON.")

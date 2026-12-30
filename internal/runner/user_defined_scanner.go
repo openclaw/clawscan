@@ -77,7 +77,7 @@ func (adapter userDefinedScannerAdapter) Run(runner ExternalScannerRunner, targe
 	} else if unsafeWindowsShellTarget(target) {
 		return ScannerResult{
 			Status: "failed", StartedAt: startedAt, CompletedAt: time.Now().UTC().Format(time.RFC3339Nano),
-			Error: fmt.Sprintf(`User-defined scanner %s cannot receive targets containing %%, !, or " on the Windows host shell; use the Docker sandbox or a target without those characters`, adapter.config.ID),
+			Error: fmt.Sprintf(`User-defined scanner %s cannot receive targets containing %%, !, or " on the Windows host shell; use a container sandbox or a target without those characters`, adapter.config.ID),
 		}, nil
 	}
 	rendered := targetPlaceholderPattern.ReplaceAllStringFunc(adapter.config.Command, func(string) string {
@@ -94,10 +94,10 @@ func (adapter userDefinedScannerAdapter) Run(runner ExternalScannerRunner, targe
 	}
 	// Never run with a target-derived working directory: it would hand the
 	// scanner writable access to files next to the target (a writable bind
-	// mount under Docker). Host runs get a fresh isolated dir; Docker runs keep
+	// mount in a container). Host runs get a fresh isolated dir; container runs keep
 	// "" so nothing is mounted and the container workdir is already isolated.
 	cwd := ""
-	if runner.SandboxMode != SandboxModeDocker {
+	if !containerSandbox(runner.SandboxMode) {
 		isolated, err := os.MkdirTemp("", "clawscan-scanner-")
 		if err != nil {
 			return ScannerResult{
@@ -157,7 +157,7 @@ func gateEligibleExitCode(exitCode *int) *int {
 }
 
 func userDefinedScannerShell(goos string, sandboxMode string) judgeShellSpec {
-	if sandboxMode == SandboxModeDocker {
+	if containerSandbox(sandboxMode) {
 		return judgeShellForGOOS("linux")
 	}
 	return judgeShellForGOOS(goos)

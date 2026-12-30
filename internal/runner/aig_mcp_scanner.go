@@ -125,13 +125,13 @@ func (runner ExternalScannerRunner) runAIGMCP(target string, startedAt string) (
 	if !info.IsDir() {
 		return skipped("aig-mcp-scan supports local plugin directories only; file targets are unsupported."), nil
 	}
-	if runner.SandboxMode != SandboxModeDocker && strings.TrimSpace(runner.Env[aigMCPAllowHostExecEnv]) != "1" {
+	if !containerSandbox(runner.SandboxMode) && strings.TrimSpace(runner.Env[aigMCPAllowHostExecEnv]) != "1" {
 		return ScannerResult{
 			Status:      "failed",
 			StartedAt:   startedAt,
 			CompletedAt: completedAt(),
 			Command:     []string{aigMCPCommand, "--repo", target},
-			Error:       "aig-mcp-scan runs an LLM agent over untrusted artifact content; run it in the Docker sandbox, or set " + aigMCPAllowHostExecEnv + "=1 to accept host execution on a disposable host.",
+			Error:       "aig-mcp-scan runs an LLM agent over untrusted artifact content; run it in a container sandbox, or set " + aigMCPAllowHostExecEnv + "=1 to accept host execution on a disposable host.",
 		}, nil
 	}
 
