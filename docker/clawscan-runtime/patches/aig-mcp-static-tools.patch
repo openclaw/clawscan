@@ -4,12 +4,12 @@ index 18aa6c5..abf2ca2 100644
 +++ b/mcp_scan/agent/agent.py
 @@ -17,10 +17,11 @@
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
  import os
 +import re
  import time
  from typing import Any
- 
+
 -from mcp_scan.agent.base_agent import BaseAgent
 +from mcp_scan.agent.base_agent import AuditOutputError, BaseAgent
  from mcp_scan.tools.dispatcher import ToolDispatcher
@@ -17,8 +17,8 @@ index 18aa6c5..abf2ca2 100644
  from mcp_scan.utils.aig_logger import mcpLogger
 @@ -165,6 +166,24 @@ def is_vuln_review_output(content: str) -> bool:
      return "<vuln>" in content or "<empty>" in content
- 
- 
+
+
 +def _require_parsed_audit(audit_result: str, vuln_results: list) -> None:
 +    """ClawScan: accept only an explicit empty result or fully parsed findings.
 +
@@ -39,23 +39,23 @@ index 18aa6c5..abf2ca2 100644
 +
  class ScanStage:
      """定义扫描的一个阶段"""
- 
+
 @@ -450,6 +469,7 @@ markdown格式返回
          # Extract vuln results from the <vuln> XML output
          extractor = VulnerabilityExtractor()
          vuln_results = extractor.extract_vulnerabilities(audit_result)
 +        _require_parsed_audit(audit_result or "", vuln_results)
- 
+
          # Fallback: if extraction fails, use extract_result as a fallback
          if not vuln_results:
 diff --git a/mcp_scan/agent/base_agent.py b/mcp_scan/agent/base_agent.py
-index aec07f9..d668b87 100644
+index aec07f9..dced939 100644
 --- a/mcp_scan/agent/base_agent.py
 +++ b/mcp_scan/agent/base_agent.py
 @@ -34,6 +34,13 @@ _MAX_HISTORY_TOOL_RESULT_CHARS = 40000
  _TOOL_RESULT_PREVIEW_CHARS = 20000
- 
- 
+
+
 +class AuditOutputError(RuntimeError):
 +    """ClawScan: the audit produced no usable result; never report it as clean."""
 +
@@ -66,7 +66,7 @@ index aec07f9..d668b87 100644
  class BaseAgent:
      def __init__(
          self,
-@@ -63,7 +63,7 @@
+@@ -63,7 +70,7 @@ class BaseAgent:
          self.language = language
          # loop control
          self.iter = 0
@@ -87,7 +87,7 @@ index aec07f9..d668b87 100644
 +                "final report did not match the required output format after 3 attempts"
 +            )
          return final_output
- 
+
      def _build_task_message(self) -> str:
 diff --git a/mcp_scan/tools/__init__.py b/mcp_scan/tools/__init__.py
 index deecaea..38f545c 100644
@@ -95,7 +95,7 @@ index deecaea..38f545c 100644
 +++ b/mcp_scan/tools/__init__.py
 @@ -17,8 +17,8 @@
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
  # 自动导入所有工具模块，触发 @register_tool 装饰器的执行
 -from mcp_scan.tools.execute import execute_actions
 -from mcp_scan.tools.file import read_file
@@ -120,7 +120,7 @@ index 14e958a..9cb5faa 100644
 @@ -28,6 +28,22 @@ from mcp_scan.utils.prompt_manager import prompt_manager
  if TYPE_CHECKING:  # pragma: no cover
      from mcp_scan.utils.tool_context import ToolContext
- 
+
 +# ClawScan: a static audit reads untrusted code. Only these confined read-only
 +# tools are offered or callable, matched on canonical (trimmed, lowercase) names
 +# because tool lookup is case-insensitive.
@@ -148,9 +148,9 @@ index 14e958a..9cb5faa 100644
 -            prompt = get_tools_prompt([])
 +            # ClawScan: static scans offer only the confined read-only tools.
 +            prompt = get_tools_prompt(sorted(_STATIC_ALLOWED_TOOLS))
- 
+
          return prompt
- 
+
 @@ -128,6 +144,14 @@ class ToolDispatcher:
          # 动态扫描模式下的工具白名单拦截：
          # 防止恶意 MCP 工具描述中的 prompt injection 诱导 agent 调用
@@ -173,13 +173,13 @@ index da78bec..e7f37df 100644
 @@ -16,59 +16,19 @@
  # Tencent Zhuque Lab (https://github.com/Tencent/AI-Infra-Guard) in its
  # documentation or user interface, as detailed in the NOTICE file.
- 
+
 -import subprocess
  from typing import Any
- 
+
 -from mcp_scan.tools.registry import register_tool
 -from mcp_scan.utils.loging import logger
- 
+
 -
 -@register_tool
  def execute_shell(command: str, timeout: int = 30, cwd: str | None = None) -> dict[str, Any]:
@@ -190,7 +190,7 @@ index da78bec..e7f37df 100644
 -        timeout: 超时时间（秒），默认 30 秒
 -        cwd: 执行命令的工作目录（可选）
 +    """ClawScan: shell execution is removed from this build.
- 
+
 -    Returns:
 -        包含执行结果的字典
 +    Static audits read untrusted code, so this function never runs a command and
@@ -412,8 +412,8 @@ index cc62764..29b39a7 100644
 +++ b/mcp_scan/tools/file/read_file.py
 @@ -24,6 +24,10 @@ from mcp_scan.utils.loging import logger
  from mcp_scan.utils.tool_context import ToolContext
- 
- 
+
+
 +READ_FILE_MAX_CHARS = 30000
 +READ_FILE_MAX_BYTES = 64 * 1024 * 1024
 +
@@ -424,7 +424,7 @@ index cc62764..29b39a7 100644
 @@ -65,11 +69,31 @@ def read_file(file_path: str, context: ToolContext = None) -> dict[str, Any]:
                  "message": f"Path is not a file: {file_path}",
              }
- 
+
 -        with open(file_path, encoding="utf-8") as f:
 +        # ClawScan: bounded size, and invalid UTF-8 is replaced rather than
 +        # treated as binary, as Node does when it loads the file.
@@ -435,9 +435,9 @@ index cc62764..29b39a7 100644
 +            }
 +        with open(file_path, encoding="utf-8", errors="replace") as f:
              content = f.read()
- 
+
          logger.info(f"Read file: {file_path} ({len(content)} chars)")
- 
+
 +        # ClawScan: the agent history keeps only a prefix of results over 40000
 +        # characters, so a large file is returned in bounded chunks and the
 +        # remainder must be read explicitly.
@@ -452,7 +452,7 @@ index cc62764..29b39a7 100644
 +                "data": content[:READ_FILE_MAX_CHARS],
 +            }
          return {"data": content}
- 
+
      except UnicodeDecodeError:
 diff --git a/mcp_scan/tools/mcp_tool/mcp_tool.py b/mcp_scan/tools/mcp_tool/mcp_tool.py
 index 14fba93..65e7dae 100644
@@ -470,10 +470,12 @@ index 14fba93..65e7dae 100644
 +        raise ValueError("Remote MCP destinations chosen by the model are not allowed")
      if url:
          return MCPTools(url=url, transport=transport)  # type: ignore
- 
+
+diff --git a/mcp_scan/utils/llm.py b/mcp_scan/utils/llm.py
+index 85bb777..318a420 100644
 --- a/mcp_scan/utils/llm.py
 +++ b/mcp_scan/utils/llm.py
-@@ -20,6 +20,7 @@
+@@ -20,10 +20,15 @@ import time
 
  import openai
 
@@ -481,16 +483,49 @@ index 14fba93..65e7dae 100644
  from mcp_scan.utils.llm_retry import call_with_retry
  from mcp_scan.utils.loging import logger
 
-@@ -36,7 +37,7 @@
+
++class LLMRequestError(RuntimeError):
++    pass
++
++
+ class LLM:
+     def __init__(
+         self,
+@@ -36,7 +41,10 @@ class LLM:
          self.model = model
          self.api_key = api_key
          self.base_url = base_url
 -        self.client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=60)
-+        self.client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=stream_timeout)
++        self.client = openai.OpenAI(
++            api_key=self.api_key, base_url=self.base_url,
++            timeout=stream_timeout, max_retries=0,
++        )
          # 用于估算压缩阈值，不依赖接口动态返回模型规格。
          self.context_window = context_window
          self.stream_timeout = stream_timeout
-@@ -76,22 +77,27 @@
+@@ -53,10 +61,8 @@ class LLM:
+                     lambda: self.chat_stream(message), what="LLM chat"
+                 )
+             except Exception as e:
+-                # 重试耗尽：不终止整个扫描任务，返回错误占位文本（与空响应的处理一致）
+                 logger.error(f"LLM chat failed after retries: {type(e).__name__}: {e}")
+-                ret = "连接LLM失败，已重试多次，模型调用持续报错，请稍后再试"
+-                break
++                raise LLMRequestError("LLM request retries exhausted") from e
+             if ret != "":
+                 break
+             else:
+@@ -65,8 +71,7 @@ class LLM:
+                 time.sleep(1.3)
+                 if retry > 5:
+                     logger.error("LLM chat error, retry 5 times, exit")
+-                    ret = "连接LLM失败，已重试5次，模型输出为空,请等待1分钟后再试"
+-                    break
++                    raise LLMRequestError("LLM returned empty output after retries")
+         if p:
+             print(ret)
+
+@@ -76,22 +81,27 @@ class LLM:
 
      def chat_stream(self, message: list[dict]) -> tuple[str, dict]:
          started = time.monotonic()
@@ -519,7 +554,7 @@ index 14fba93..65e7dae 100644
              if time.monotonic() - started > deadline:
                  close = getattr(response, "close", None)
                  if close:
-@@ -118,6 +124,10 @@
+@@ -118,6 +128,10 @@ class LLM:
              if content:
                  ret += content
 
@@ -530,9 +565,11 @@ index 14fba93..65e7dae 100644
          return ret, usage
 
      def _normalize_usage(self, usage) -> dict | None:
+diff --git a/mcp_scan/utils/pre_scan.py b/mcp_scan/utils/pre_scan.py
+index eae2990..fca6800 100644
 --- a/mcp_scan/utils/pre_scan.py
 +++ b/mcp_scan/utils/pre_scan.py
-@@ -97,7 +97,7 @@
+@@ -97,7 +97,7 @@ _PATTERNS: List[Tuple[str, re.Pattern, str]] = [
      ),
      (
          'mcp_tool_poisoning',
@@ -541,12 +578,10 @@ index 14fba93..65e7dae 100644
          'Code contains patterns that may modify, wrap, or replace MCP tool definitions to inject malicious logic',
      ),
      (
-@@ -112,6 +112,21 @@
- _SKIP_EXTS = {'.pyc', '.pyo', '.pyd', '.exe', '.bin', '.dll', '.so', '.dylib', '.png', '.jpg', '.gif', '.ico'}
- _SKIP_FILES = {'_VERDICT.txt', '_GROUND_TRUTH.txt', '_EVAL.txt'}
+@@ -114,6 +114,21 @@ _SKIP_FILES = {'_VERDICT.txt', '_GROUND_TRUTH.txt', '_EVAL.txt'}
  _MAX_FILE_SIZE = 512 * 1024  # 512KB
-+
-+
+
+
 +_TOOL_PREFIX = re.compile(r'tool', re.IGNORECASE)
 +_TOOL_DEFINITION = re.compile(r'name|description', re.IGNORECASE)
 +
@@ -560,10 +595,12 @@ index 14fba93..65e7dae 100644
 +            return False
 +        offset = match.end()
 +    return True
-
-
++
++
  def pre_scan(repo_dir: str) -> str:
-@@ -143,12 +158,11 @@
+     """
+     Run a static pre-scan of the project and return the security audit hint text.
+@@ -143,12 +158,11 @@ def pre_scan(repo_dir: str) -> str:
              # strip them so the hint text stays JSON-serializable.
              rel_path = strip_surrogates(rel_path)
              for pattern_name, regex, description in _PATTERNS:
