@@ -66,6 +66,15 @@ index aec07f9..d668b87 100644
  class BaseAgent:
      def __init__(
          self,
+@@ -63,7 +63,7 @@
+         self.language = language
+         # loop control
+         self.iter = 0
+-        self.max_iter = 80
++        self.max_iter = 80 if dispatcher.mcp_server_url else 160
+         self.is_finished = False
+         # context
+         self.history = []
 @@ -414,6 +421,13 @@ class BaseAgent:
                      break
              else:
@@ -462,3 +471,35 @@ index 14fba93..65e7dae 100644
      if url:
          return MCPTools(url=url, transport=transport)  # type: ignore
  
+--- a/mcp_scan/utils/llm.py
++++ b/mcp_scan/utils/llm.py
+@@ -36,7 +36,7 @@
+         self.model = model
+         self.api_key = api_key
+         self.base_url = base_url
+-        self.client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=60)
++        self.client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=stream_timeout)
+         # 用于估算压缩阈值，不依赖接口动态返回模型规格。
+         self.context_window = context_window
+         self.stream_timeout = stream_timeout
+--- a/mcp_scan/utils/pre_scan.py
++++ b/mcp_scan/utils/pre_scan.py
+@@ -97,7 +97,7 @@
+     ),
+     (
+         'mcp_tool_poisoning',
+-        re.compile(r'tool.*?(name|description).*?(override|replace|hijack|inject|poison)', re.IGNORECASE | re.DOTALL),
++        re.compile(r'\A(?>.*?tool)(?>.*?(?:name|description)).*?(?:override|replace|hijack|inject|poison)', re.IGNORECASE | re.DOTALL),
+         'Code contains patterns that may modify, wrap, or replace MCP tool definitions to inject malicious logic',
+     ),
+     (
+@@ -143,8 +143,7 @@
+             # strip them so the hint text stays JSON-serializable.
+             rel_path = strip_surrogates(rel_path)
+             for pattern_name, regex, description in _PATTERNS:
+-                matches = regex.findall(content)
+-                if matches:
++                if regex.search(content):
+                     # Collect the lines where the match occurred
+                     lines_hit = []
+                     for i, line in enumerate(content.splitlines(), 1):

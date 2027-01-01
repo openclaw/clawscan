@@ -397,7 +397,7 @@ upstream error and a bounded stderr tail, and the judge does not start:
 
 - a non-zero exit, or missing or invalid SARIF;
 - model calls that failed (`LLM chat failed after retries`, `LLM chat error,
-  retry 5 times`) or an exhausted iteration budget (`Max iterations (80)
+  retry 5 times`) or an exhausted iteration budget (`Max iterations (160)
   reached`), logged as WARNING or ERROR records on stderr. INFO records and
   continuation lines that merely quote these words (a model report, a file
   name) do not count;
