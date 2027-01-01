@@ -99,7 +99,7 @@ func TestSkillSpectorModelSettingsReachDocker(t *testing.T) {
 	}
 	opts := Options{Scanners: []string{"skillspector"}}
 	host := &recordingCommandRunner{}
-	commandRunner := dockerCommandRunner{
+	commandRunner := sandboxCommandRunner{
 		Host: host, Env: env, Image: DefaultSandboxImage,
 		EnvNames: sandboxEnvNames(opts, env),
 	}

@@ -281,7 +281,7 @@ func TestSandboxMetadataRecordsEffectiveMountPermissions(t *testing.T) {
 
 func TestParseArgsRejectsUnsupportedSandboxMode(t *testing.T) {
 	_, err := ParseArgs([]string{"./my-skill", "--scanner", "skillspector", "--sandbox", "host"})
-	if err == nil || err.Error() != "Unsupported --sandbox mode: host (valid: docker, off)" {
+	if err == nil || err.Error() != "Unsupported --sandbox mode: host (valid: docker, apple, off)" {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -1189,7 +1189,7 @@ func TestUserDefinedScannerMountsDockerTargetReadOnly(t *testing.T) {
 	hostRunner := &recordingCommandRunner{stdout: `{}`}
 	result, err := (ExternalScannerRunner{
 		Registry: registry,
-		CommandRunner: dockerCommandRunner{
+		CommandRunner: sandboxCommandRunner{
 			Host: hostRunner, Image: "test-image",
 		},
 		Env: map[string]string{}, SandboxMode: SandboxModeDocker,

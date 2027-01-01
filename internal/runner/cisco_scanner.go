@@ -22,7 +22,7 @@ func (runner ExternalScannerRunner) runCisco(target string, startedAt string) (S
 	args := []string{"scan", target, "--format", "json", "--output", resultPath}
 	args = append(args, ciscoAnalyzerArgs(runner.Env)...)
 	cwd := ""
-	if runner.SandboxMode == SandboxModeDocker {
+	if containerSandbox(runner.SandboxMode) {
 		cwd = resultDir
 	}
 	return runner.runReportFile(command, args, cwd, startedAt, resultPath, "Cisco skill-scanner did not write JSON output.", func(raw []byte) error {

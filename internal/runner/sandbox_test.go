@@ -49,3 +49,8 @@ func TestDockerSandboxLabelsForWorkerCleanup(t *testing.T) {
 		})
 	}
 }
+
+func dockerMounts(cwd string, args []string, extra []SandboxMount) []string {
+	mounts, _ := sandboxMounts(SandboxModeDocker, cwd, args, extra)
+	return mounts
+}
