@@ -264,6 +264,8 @@ func defaultScannerAdapters() []ScannerAdapter {
 				OptionalEnv: []string{
 					"OPENAI_API_KEY",
 					"DEFAULT_MODEL",
+					"REASONING_EFFORT",
+					"AIG_SERVICE_TIER",
 					"DEFAULT_BASE_URL",
 					"DEFAULT_MODEL_CONTEXT_WINDOW",
 					aigMCPAllowHostExecEnv,

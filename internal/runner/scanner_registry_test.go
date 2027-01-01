@@ -380,6 +380,11 @@ func TestDefaultScannerRegistryProvidesCatalogInfo(t *testing.T) {
 		t.Fatalf("socket required env = %q", got)
 	}
 
+	mcp, _ := registry.Info(aigMCPScannerID)
+	if got := strings.Join(mcp.OptionalEnv, ","); got != "OPENAI_API_KEY,DEFAULT_MODEL,REASONING_EFFORT,AIG_SERVICE_TIER,DEFAULT_BASE_URL,DEFAULT_MODEL_CONTEXT_WINDOW,AIG_MCP_SCAN_ALLOW_HOST_EXEC" {
+		t.Fatalf("aig-mcp optional env = %q", got)
+	}
+
 	aig, _ := registry.Info("aig")
 	if got := strings.Join(aig.RequiredEnv, ","); got != "LLM_API_KEY" {
 		t.Fatalf("aig required env = %q", got)
