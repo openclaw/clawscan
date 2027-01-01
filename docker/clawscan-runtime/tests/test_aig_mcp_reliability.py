@@ -86,3 +86,35 @@ def test_terminal_stream_event_must_arrive_within_response_budget(monkeypatch, f
                 llm.chat_stream([{"role": "user", "content": "audit"}])
     finally:
         llm.client.close()
+
+
+@pytest.mark.parametrize("configured, expected", [(" medium ", "medium"), ("", None), (None, None)])
+def test_model_request_preserves_configured_reasoning_effort(monkeypatch, configured, expected):
+    import json
+    from mcp_scan.utils.llm import LLM
+
+    if configured is None:
+        monkeypatch.delenv("REASONING_EFFORT", raising=False)
+    else:
+        monkeypatch.setenv("REASONING_EFFORT", configured)
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            'data: {"choices":[{"delta":{"content":"<empty>"}}]}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    llm = LLM("stub", "stub-key", "https://model.invalid/v1")
+    llm.client._client.close()
+    llm.client._client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        assert llm.chat_stream([{"role": "user", "content": "audit"}])[0] == "<empty>"
+    finally:
+        llm.client.close()
+    assert len(requests) == 1
+    if expected is None:
+        assert "reasoning_effort" not in requests[0]
+    else:
+        assert requests[0]["reasoning_effort"] == expected

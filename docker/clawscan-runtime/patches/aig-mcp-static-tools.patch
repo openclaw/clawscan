@@ -473,7 +473,15 @@ index 14fba93..65e7dae 100644
  
 --- a/mcp_scan/utils/llm.py
 +++ b/mcp_scan/utils/llm.py
-@@ -36,7 +36,7 @@
+@@ -20,6 +20,7 @@
+
+ import openai
+
++from mcp_scan.utils.config import get_env
+ from mcp_scan.utils.llm_retry import call_with_retry
+ from mcp_scan.utils.loging import logger
+
+@@ -36,7 +37,7 @@
          self.model = model
          self.api_key = api_key
          self.base_url = base_url
@@ -482,7 +490,23 @@ index 14fba93..65e7dae 100644
          # 用于估算压缩阈值，不依赖接口动态返回模型规格。
          self.context_window = context_window
          self.stream_timeout = stream_timeout
-@@ -87,11 +87,11 @@
+@@ -76,22 +77,27 @@
+
+     def chat_stream(self, message: list[dict]) -> tuple[str, dict]:
+         started = time.monotonic()
++        request_options = {}
++        reasoning_effort = (get_env("REASONING_EFFORT") or "").strip()
++        if reasoning_effort:
++            request_options["reasoning_effort"] = reasoning_effort
+         response = self.client.chat.completions.create(
+             model=self.model,
+             messages=message,
+             stream=True,
+             # usage 一般在流式结束时返回，前面的 chunk 通常为空。
+             stream_options={"include_usage": True},
++            **request_options,
+         )
+
          ret = ""
          usage = None
 
@@ -495,7 +519,7 @@ index 14fba93..65e7dae 100644
              if time.monotonic() - started > deadline:
                  close = getattr(response, "close", None)
                  if close:
-@@ -118,6 +118,10 @@
+@@ -118,6 +124,10 @@
              if content:
                  ret += content
 
