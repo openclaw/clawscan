@@ -90,6 +90,11 @@ clean prediction; predictions export rejects incomplete evidence. Applicable
 scanner verdict exits and unsupported-target skips retain their existing
 semantics, and unsuccessful observations remain visible in case evaluations.
 
+The maintained `aig-mcp` runtime forwards a nonempty `REASONING_EFFORT` to
+each model request, including follow-up tool reads. Profiles and operators own
+that setting; leaving it unset or empty omits the wire field. Request and
+whole-audit deadlines still apply, and an incomplete audit is not a clean scan.
+
 ## Adding a built-in scanner adapter
 
 First evaluate the scanner with a [custom profile](#profile-scanner-configuration)

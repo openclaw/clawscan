@@ -299,3 +299,23 @@ def test_static_audit_can_finish_after_eighty_read_steps(staged):
     assert "Max iterations" not in result.stderr
     assert len(model.requests) == 86
     assert canary.connections == 0
+
+
+def test_configured_reasoning_effort_reaches_every_cli_request(staged):
+    canary = Canary()
+    model = ModelStub([
+        "<function=read_file><parameter=file_path>plugin/index.js</parameter></function>",
+        "<empty>\n<function=finish><parameter=content><empty></parameter></function>",
+    ])
+    try:
+        result = run_entry(staged, model, canary.port, {"REASONING_EFFORT": "medium"})
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert len(model.requests) >= 2
+    assert all(request.get("reasoning_effort") == "medium" for request in model.requests)
+    assert LOCAL_MARKER in model.user_messages()
+    assert canary.connections == 0
+    sarif = json.loads((staged / "out.sarif.json").read_text())
+    assert sarif["runs"][0]["properties"]["scanNote"] == "complete"
