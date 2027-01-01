@@ -40,6 +40,35 @@ def test_model_request_uses_the_response_budget(budget, delay, succeeds):
         llm.client.close()
 
 
+@pytest.mark.parametrize("delay, succeeds", [(400, True), (650, False)])
+def test_default_response_window_accepts_slow_first_token_but_stays_bounded(monkeypatch, delay, succeeds):
+    from mcp_scan.utils import llm as module
+
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    llm = module.LLM("stub", "stub-key", "https://model.invalid/v1")
+
+    def respond(request):
+        clock[0] += delay
+        if delay > request.extensions["timeout"]["read"]:
+            raise httpx.ReadTimeout("delayed first token", request=request)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            'data: {"choices":[{"delta":{"content":"<empty>"}}]}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    llm.client._client.close()
+    llm.client._client = httpx.Client(transport=httpx.MockTransport(respond), timeout=llm.client.timeout)
+    try:
+        if succeeds:
+            assert llm.chat_stream([{"role": "user", "content": "audit"}])[0] == "<empty>"
+        else:
+            with pytest.raises(openai.APITimeoutError):
+                llm.chat_stream([{"role": "user", "content": "audit"}])
+    finally:
+        llm.client.close()
+
+
 def test_tool_poisoning_pattern_preserves_ordered_detection():
     from mcp_scan.utils.pre_scan import _PATTERNS, _pattern_matches
 

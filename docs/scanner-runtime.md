@@ -207,15 +207,19 @@ provides the equivalent tested behavior. The runtime updater follows A.I.G's Git
 HEAD rather than PyPI until a compatible release is available.
 
 Static MCP audits allow 160 agent steps (dynamic MCP sessions retain 80).
-The HTTP read timeout uses the existing complete-response budget, 300 seconds
-by default, so a slow first token does not hit a separate 60-second cutoff.
+The HTTP read timeout and complete-response budget default to 600 seconds.
+A slow but valid first response can use that window without hitting a separate
+300-second cutoff. Explicit response budgets remain honored. The native plugin
+and Template scan deadline remains 30 minutes; increasing the per-response
+window does not extend that whole-scan deadline.
 The MCP request wrapper is the sole retry owner: up to five attempts with its
-existing backoff, and SDK automatic retries disabled. Each attempt starts its
-own response clock. Previously the SDK could make three HTTP attempts inside
-one response clock, discarding a healthy retry after an earlier timeout and
-stretching five configured trials toward 75 minutes. Five 300-second HTTP
-timeouts plus the existing backoffs now total 1,515 seconds in that scenario;
-the native process deadline remains the backstop for noncooperative streams.
+existing backoff, subject to the caller's remaining scan deadline, and SDK
+automatic retries disabled. Each attempt starts its own response clock. The
+caller may cancel before all five attempts fit. Previously the SDK could make
+three HTTP attempts inside one response clock, discarding a healthy retry
+after an earlier timeout and stretching five configured trials toward 75
+minutes. The native process deadline remains the backstop for noncooperative
+streams.
 Exhausted requests and repeated empty responses raise a terminal error during
 audit, history compaction, or final reporting, rather than becoming placeholder
 assistant text and a successful SARIF. Transient failures can still recover.
