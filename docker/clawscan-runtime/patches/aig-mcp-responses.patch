@@ -1,6 +1,6 @@
 --- a/mcp_scan/utils/llm.py
 +++ b/mcp_scan/utils/llm.py
-@@ -16,7 +16,16 @@
+@@ -16,7 +16,17 @@
  # Tencent Zhuque Lab (https://github.com/Tencent/AI-Infra-Guard) in its
  # documentation or user interface, as detailed in the NOTICE file.
 
@@ -14,25 +14,27 @@
 +from concurrent.futures import Future
 +from datetime import datetime, timezone
 +from email.utils import parsedate_to_datetime
++from urllib.parse import urlsplit
 
  import openai
 
-@@ -48,6 +57,7 @@
+@@ -48,6 +58,8 @@
          # 用于估算压缩阈值，不依赖接口动态返回模型规格。
          self.context_window = context_window
          self.stream_timeout = stream_timeout
 +        self._responses_headers = {}
++        self._use_responses = (self.model == "gpt-6.1-sol" and urlsplit(self.base_url).hostname == "api.openai.com")
 
      def chat(self, message: list[dict], p=False, ret_usage=False) -> str | tuple[str, dict]:
          ret = ""
-@@ -57,9 +67,12 @@
+@@ -57,9 +69,12 @@
          while True:
              try:
                  # 限流/瞬时异常在 call_with_retry 内按退避策略重试，耗尽后上抛
 -                ret, usage = call_with_retry(
 -                    lambda: self.chat_stream(message), what="LLM chat"
 -                )
-+                if self.model == "gpt-6.1-sol":
++                if self._use_responses:
 +                    ret, usage = self.chat_stream(message)
 +                else:
 +                    ret, usage = call_with_retry(
@@ -41,23 +43,21 @@
              except Exception as e:
                  logger.error(f"LLM chat failed after retries: {type(e).__name__}: {e}")
                  raise LLMRequestError("LLM request retries exhausted") from e
-@@ -80,6 +93,9 @@
+@@ -80,6 +95,9 @@
          return ret
 
      def chat_stream(self, message: list[dict]) -> tuple[str, dict]:
-+        if self.model == "gpt-6.1-sol":
++        if self._use_responses:
 +            return self._chat_responses(message)
 +
          started = time.monotonic()
          request_options = {}
          reasoning_effort = (get_env("REASONING_EFFORT") or "").strip()
-@@ -134,6 +150,279 @@
+@@ -134,6 +152,287 @@
              )
          return ret, usage
 
 +    def _chat_responses(self, message: list[dict]) -> tuple[str, dict]:
-+        # AIG tools are XML in ordinary text, not OpenAI function/tool calls.
-+        # Replay the complete local history without creating server-side state.
 +        history = []
 +        for item in message:
 +            role, content = item.get("role"), item.get("content")
@@ -246,7 +246,7 @@
 +            base_url=self.base_url,
 +            default_headers=self._responses_headers,
 +            max_retries=0,
-+            timeout=min(60, max(0.001, deadline - time.monotonic())),
++            timeout=max(0.001, deadline - time.monotonic()),
 +        )
 +        try:
 +            for attempt in range(1, 4):
@@ -259,7 +259,7 @@
 +                logger.info(f"aig_provider_attempt v=1 call={call_id} attempt={attempt} outcome=started")
 +                try:
 +                    response = await client.with_options(
-+                        timeout=min(60, max(0.001, deadline - time.monotonic())),
++                        timeout=max(0.001, deadline - time.monotonic()),
 +                        max_retries=0,
 +                    ).responses.create(
 +                        model=self.model, input=history, stream=True, store=False, **options
@@ -271,9 +271,19 @@
 +                        await self._responses_close(response.close)
 +                except openai.APIError as exc:
 +                    category = self._responses_transient(exc)
-+                    logger.info(f"aig_provider_attempt v=1 call={call_id} attempt={attempt} outcome=failed category={category or 'nonretryable'}")
++                    status = getattr(exc, "status_code", None)
++                    failure = category or {
++                        401: "credentials_rejected", 403: "permission_denied",
++                        400: "request_rejected", 404: "request_rejected", 422: "request_rejected",
++                        429: "rate_limited",
++                    }.get(status, "provider_error")
++                    if isinstance(exc, openai.APITimeoutError):
++                        failure = "timeout"
++                    elif isinstance(exc, openai.APIConnectionError):
++                        failure = "connection_failed"
++                    logger.info(f"aig_provider_attempt v=1 call={call_id} attempt={attempt} outcome=failed category={failure}")
 +                    if category is None or attempt == 3:
-+                        raise RuntimeError("OpenAI Responses provider error; no completed audit") from None
++                        raise RuntimeError(f"OpenAI Responses provider error ({failure}); no completed audit") from None
 +                    if getattr(exc, "response", None) is not None:
 +                        headers = exc.response.headers
 +                    delay = self._responses_retry_delay(attempt, headers)

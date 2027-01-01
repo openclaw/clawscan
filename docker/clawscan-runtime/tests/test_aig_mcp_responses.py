@@ -25,11 +25,13 @@ def mcp_client(monkeypatch, tmp_path):
     real_sync, real_async = openai.OpenAI, openai.AsyncOpenAI
     clients = []
 
-    def factory(responses, budget=600, model=MODEL):
+    def factory(responses, budget=600, model=MODEL, base_url="https://api.openai.com/custom/v1", first_byte_delay=None):
         requests, wires = [], []
 
         def respond(request):
             requests.append(request)
+            if first_byte_delay is not None and first_byte_delay > request.extensions["timeout"]["read"]:
+                raise httpx.ReadTimeout("delayed first byte", request=request)
             value = responses[min(len(requests) - 1, len(responses) - 1)]
             if isinstance(value, tuple):
                 status, body = value
@@ -56,7 +58,7 @@ def mcp_client(monkeypatch, tmp_path):
 
         monkeypatch.setattr(openai, "OpenAI", sync_client)
         monkeypatch.setattr(openai, "AsyncOpenAI", async_client)
-        client = module.LLM(model, "fixture-not-a-key", "https://mcp.invalid/custom/v1", stream_timeout=budget)
+        client = module.LLM(model, "fixture-not-a-key", base_url, stream_timeout=budget)
         if hasattr(client, "_responses_retry_delay"):
             monkeypatch.setattr(client, "_responses_retry_delay", lambda *_: 0)
         return client, requests, wires
@@ -165,3 +167,43 @@ def test_mcp_responses_preserve_existing_service_tier_override(mcp_client, monke
     client, requests, _ = mcp_client([happy_events()])
     assert client.chat(HISTORY) == TEXT
     assert json.loads(requests[0].content)["service_tier"] == tier
+
+
+def test_mcp_responses_preserve_the_full_slow_first_byte_budget(mcp_client):
+    client, requests, _ = mcp_client([happy_events()], first_byte_delay=90)
+    assert client.chat(HISTORY) == TEXT
+    assert len(requests) == 1
+    assert 590 <= requests[0].extensions["timeout"]["read"] <= 600
+
+
+def test_mcp_same_model_custom_gateway_keeps_chat_completions(mcp_client):
+    chunks = [{"choices": [{"delta": {"content": TEXT}}]}]
+    client, requests, _ = mcp_client([chunks], base_url="https://gateway.invalid/v1")
+    assert client.chat(HISTORY) == TEXT
+    assert len(requests) == 1
+    assert requests[0].url.path == "/v1/chat/completions"
+    payload = json.loads(requests[0].content)
+    assert payload["model"] == MODEL
+    assert "service_tier" not in payload
+
+
+@pytest.mark.parametrize("status,category", [(401,"credentials_rejected"),(403,"permission_denied"),(400,"request_rejected"),(404,"request_rejected"),(429,"rate_limited")])
+def test_mcp_provider_failures_have_safe_actionable_categories(mcp_client, status, category):
+    from mcp_scan.utils.llm import LLMRequestError
+
+    client, requests, _ = mcp_client([(status,{"error":{"message":"private-provider-body","type":"api_error"}})])
+    with pytest.raises(LLMRequestError) as error:
+        client.chat(HISTORY)
+    assert len(requests) == 1
+    assert category in str(error.value.__cause__)
+    assert "private-provider-body" not in str(error.value.__cause__)
+
+
+def test_mcp_expired_read_has_safe_timeout_category_without_outer_retries(mcp_client):
+    from mcp_scan.utils.llm import LLMRequestError
+
+    client, requests, _ = mcp_client([happy_events()], first_byte_delay=650)
+    with pytest.raises(LLMRequestError) as error:
+        client.chat(HISTORY)
+    assert len(requests) == 1
+    assert "(timeout)" in str(error.value.__cause__)
