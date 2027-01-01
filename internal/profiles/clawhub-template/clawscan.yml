@@ -15,6 +15,7 @@ profiles:
         - LLM_API_KEY
         - DEFAULT_MODEL
         - REASONING_EFFORT
+        - AIG_SERVICE_TIER
         - DEFAULT_BASE_URL
         - OPENAI_BASE_URL
         - OVERVIEW_MODEL
