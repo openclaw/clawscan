@@ -472,7 +472,7 @@ index 14fba93..65e7dae 100644
          return MCPTools(url=url, transport=transport)  # type: ignore
 
 diff --git a/mcp_scan/utils/llm.py b/mcp_scan/utils/llm.py
-index 85bb777..318a420 100644
+index 85bb777..48d8ba1 100644
 --- a/mcp_scan/utils/llm.py
 +++ b/mcp_scan/utils/llm.py
 @@ -20,10 +20,15 @@ import time
@@ -491,7 +491,13 @@ index 85bb777..318a420 100644
  class LLM:
      def __init__(
          self,
-@@ -36,7 +41,10 @@ class LLM:
+@@ -31,12 +36,15 @@ class LLM:
+         api_key: str,
+         base_url: str,
+         context_window: int | None = None,
+-        stream_timeout: float = 300,
++        stream_timeout: float = 600,
+     ):
          self.model = model
          self.api_key = api_key
          self.base_url = base_url
@@ -545,7 +551,7 @@ index 85bb777..318a420 100644
          ret = ""
          usage = None
 
-+        deadline = getattr(self, "stream_timeout", 300)
++        deadline = getattr(self, "stream_timeout", 600)
          for chunk in response:
              # A provider may keep a broken stream alive with empty heartbeat
              # chunks. The SDK read timeout resets for every chunk, so enforce
