@@ -1,19 +1,23 @@
 {
   "source": {
-    "commit": "aa703920e33fa0c3e284e9978e57c78b17bfc696",
-    "parent": "69075c184505cf5957210eb7ec0a017c3dfeef1d",
-    "tree": "d5e42e385874d8b8368236cedffe111c07e8e9f4",
-    "runtime_tree": "b2a30606b8e045254a197690a453efaf676e2b1b",
-    "diff_sha256": "d92267686bbf9fcc6a1e087bd783cf01037daead5cc08eeb8b9c9ad36c21ddb4",
+    "commit": "0323d2cd3bcca9fda3d162d6ec954e58592d136e",
+    "parent": "2bceba6c4a7a9387856c21a51e8bf4c32f184160",
+    "tree": "3735c4ce6bac36cbab1cf5cc68d163c785283b3f",
+    "runtime_tree": "190baa1f1fe0c0fb4a237ce4c0405ed064e106d7",
+    "diff_sha256": "b1dc1d1fa4473bc7e610247aaa532abc5dfde694d9d6dfa0ce4c80e6a8efcf15",
     "files": {
-      "docker/clawscan-runtime/Dockerfile": "e8d675c57b3976076fb054121bf88f46ef7c867c22656913680a8d3733be8681",
+      "docker/clawscan-runtime/Dockerfile": "f13a3d8b36052856ea44cc9c168474059067296d2b770fc51b160c1a143b33de",
+      "docker/clawscan-runtime/patches/aig-mcp-static-tools.patch": "a6e96fbee4c168904458a0fc108af7f06de22ea19583869e39928f1d93c74123",
       "docker/clawscan-runtime/patches/skillspector-responses.patch": "5a50fbdb2332a6bfcdbf1b6bab289f15fd8d02b61eb3e79c93158836e7169547",
-      "docker/clawscan-runtime/tests/test_skillspector_input_budget.py": "206284a89344a12a69c79ef305cde5c5bad9ccfec1ac761b6cc2d803b6715ad1",
-      "docker/clawscan-runtime/tests/test_skillspector_semantic_packets.py": "30132c6a13a9583ce71cb9d7320f3c70690ae581ee3dfb5a7b91773911b618d0",
+      "docker/clawscan-runtime/tests/test_aig_mcp_entry_network.py": "8780da355bf3947cee81071b23281284496ad4d9a12e57968bb2ab15a5457441",
+      "docker/clawscan-runtime/tests/test_aig_mcp_reliability.py": "4b36cdbe91ee81b8b92fa0b026580de987c96af0efb3c19e201de9a6ad233bb2",
+      "docker/clawscan-runtime/tests/test_aig_mcp_static_tools.py": "95000975fc389bf51bf2ba8a9aa7f9fb7c0adea13a2a997ada32f0e1ed1cb6d5",
       "docker/clawscan-runtime/tests/test_skillspector_bounded_packing.py": "04d62680025a8389e0f210df1c392a0b2e9630b8ec15bad63f63de9ac3ccd7c1",
+      "docker/clawscan-runtime/tests/test_skillspector_input_budget.py": "206284a89344a12a69c79ef305cde5c5bad9ccfec1ac761b6cc2d803b6715ad1",
       "docker/clawscan-runtime/tests/test_skillspector_lazy_workflow_imports.py": "e2c139ceb4aa8279606dbda48ff0ff3f0e281ebbb17e8d40e6c73ed599a4d8e5",
       "docker/clawscan-runtime/tests/test_skillspector_meta_packets.py": "cc9498d5941dcca8fb4c378712efd21a1af81fea21200bd7b1365027dcb904a2",
-      "docker/clawscan-runtime/tests/test_skillspector_reference_budget.py": "906ecef01c88b0ce01e5f83760657c8be928cc4fd0f1c1d9fa5d17d184c9fba7"
+      "docker/clawscan-runtime/tests/test_skillspector_reference_budget.py": "906ecef01c88b0ce01e5f83760657c8be928cc4fd0f1c1d9fa5d17d184c9fba7",
+      "docker/clawscan-runtime/tests/test_skillspector_semantic_packets.py": "30132c6a13a9583ce71cb9d7320f3c70690ae581ee3dfb5a7b91773911b618d0"
     }
   },
   "worker": {
