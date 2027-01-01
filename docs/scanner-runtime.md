@@ -92,9 +92,9 @@ report (no format attempt matched, or unparseable finding blocks) an execution
 error instead of a clean SARIF report. `tests/test_aig_mcp_static_tools.py`
 and `tests/test_aig_mcp_entry_network.py` run in the build. The second drives
 the real CLI with a loopback model stub that injects remote MCP calls and fails
-if a loopback canary sees any connection. The scanner uses Chat Completions
-without a reasoning-effort or service-tier control and receives the model and
-endpoint as explicit `-m`/`-u` flags. Only the top-level package is pinned; its
+if a loopback canary sees any connection. The scanner uses Chat Completions, forwards configured `REASONING_EFFORT`,
+and receives the model and endpoint as explicit `-m`/`-u` flags. It does not
+set a service tier. Only the top-level package is pinned; its
 dependencies resolve at build time.
 
 The release already contains the [shared discovery limiter](https://github.com/NVIDIA/SkillSpector/pull/856),
@@ -209,6 +209,20 @@ HEAD rather than PyPI until a compatible release is available.
 Static MCP audits allow 160 agent steps (dynamic MCP sessions retain 80).
 The HTTP read timeout uses the existing complete-response budget, 300 seconds
 by default, so a slow first token does not hit a separate 60-second cutoff.
+The MCP request wrapper is the sole retry owner: up to five attempts with its
+existing backoff, and SDK automatic retries disabled. Each attempt starts its
+own response clock. Previously the SDK could make three HTTP attempts inside
+one response clock, discarding a healthy retry after an earlier timeout and
+stretching five configured trials toward 75 minutes. Five 300-second HTTP
+timeouts plus the existing backoffs now total 1,515 seconds in that scenario;
+the native process deadline remains the backstop for noncooperative streams.
+Exhausted requests and repeated empty responses raise a terminal error during
+audit, history compaction, or final reporting, rather than becoming placeholder
+assistant text and a successful SARIF. Transient failures can still recover.
+This changes no model, tier, static step limit, sandbox, or publication verdict
+policy. The real SDK and CLI regressions cover both recovery and fail-closed
+exhaustion, without changing the client retry setting in the test fixture.
+
 The outer 30-minute scanner deadline remains in force. Static pre-scan
 checks preserve ordered tool-poisoning matches with Python 3.10-compatible
 searches instead of repeated backtracking

@@ -118,3 +118,58 @@ def test_model_request_preserves_configured_reasoning_effort(monkeypatch, config
         assert "reasoning_effort" not in requests[0]
     else:
         assert requests[0]["reasoning_effort"] == expected
+
+
+def test_transient_request_gets_a_fresh_response_deadline(monkeypatch):
+    from mcp_scan.utils import llm as module
+
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            clock[0] += 300
+            raise httpx.ReadTimeout("first request timed out", request=request)
+        clock[0] += 1
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            'data: {"choices":[{"delta":{"content":"<empty>"}}]}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    llm = module.LLM("stub", "stub-key", "https://model.invalid/v1", stream_timeout=300)
+    llm.client._client.close()
+    llm.client._client = httpx.Client(transport=httpx.MockTransport(respond), timeout=llm.client.timeout)
+    try:
+        assert llm.chat([{"role": "user", "content": "audit"}]) == "<empty>"
+    finally:
+        llm.client.close()
+    assert len(requests) == 2, "a healthy retry must not be discarded by the prior request's deadline"
+
+
+def test_exhausted_requests_have_one_retry_owner_and_fail_closed(monkeypatch):
+    from mcp_scan.utils import llm as module
+
+    clock = [0.0]
+    requests = []
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    def respond(request):
+        requests.append(request)
+        clock[0] += 300
+        raise httpx.ReadTimeout("request timed out", request=request)
+
+    llm = module.LLM("stub", "stub-key", "https://model.invalid/v1", stream_timeout=300)
+    llm.client._client.close()
+    llm.client._client = httpx.Client(transport=httpx.MockTransport(respond), timeout=llm.client.timeout)
+    try:
+        with pytest.raises(RuntimeError, match="LLM request retries exhausted") as error:
+            llm.chat([{"role": "user", "content": "audit"}])
+        assert isinstance(error.value.__cause__, openai.APITimeoutError)
+    finally:
+        llm.client.close()
+    assert len(requests) == 5
+    assert clock[0] == 1515
