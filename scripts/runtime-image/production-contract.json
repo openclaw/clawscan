@@ -1,16 +1,16 @@
 {
   "source": {
-    "commit": "0323d2cd3bcca9fda3d162d6ec954e58592d136e",
-    "parent": "2bceba6c4a7a9387856c21a51e8bf4c32f184160",
-    "tree": "3735c4ce6bac36cbab1cf5cc68d163c785283b3f",
-    "runtime_tree": "190baa1f1fe0c0fb4a237ce4c0405ed064e106d7",
-    "diff_sha256": "b1dc1d1fa4473bc7e610247aaa532abc5dfde694d9d6dfa0ce4c80e6a8efcf15",
+    "commit": "b2e8680c6ce5bb2c62dca04be9c5554d6be7d43d",
+    "parent": "9cd63659c366f275540138972522e78f98e774c3",
+    "tree": "f809af6d6e704cf272196487521ba06a1e0d89d0",
+    "runtime_tree": "227cb44021829958a59c8c178ea554bae16453c4",
+    "diff_sha256": "20b27a5bae49df667985bae7082f85ce2beb3278528a5518deacba72060c074b",
     "files": {
       "docker/clawscan-runtime/Dockerfile": "f13a3d8b36052856ea44cc9c168474059067296d2b770fc51b160c1a143b33de",
-      "docker/clawscan-runtime/patches/aig-mcp-static-tools.patch": "a6e96fbee4c168904458a0fc108af7f06de22ea19583869e39928f1d93c74123",
+      "docker/clawscan-runtime/patches/aig-mcp-static-tools.patch": "4f88b76e09ba29d754fb349a69bf06b13ea57ea56eb0be9013eeb424357a8ae9",
       "docker/clawscan-runtime/patches/skillspector-responses.patch": "5a50fbdb2332a6bfcdbf1b6bab289f15fd8d02b61eb3e79c93158836e7169547",
       "docker/clawscan-runtime/tests/test_aig_mcp_entry_network.py": "8780da355bf3947cee81071b23281284496ad4d9a12e57968bb2ab15a5457441",
-      "docker/clawscan-runtime/tests/test_aig_mcp_reliability.py": "4b36cdbe91ee81b8b92fa0b026580de987c96af0efb3c19e201de9a6ad233bb2",
+      "docker/clawscan-runtime/tests/test_aig_mcp_reliability.py": "7f50068f5e717448c9c9e5780a8d53d3a14e7cec61630e2929163d3278e8a55d",
       "docker/clawscan-runtime/tests/test_aig_mcp_static_tools.py": "95000975fc389bf51bf2ba8a9aa7f9fb7c0adea13a2a997ada32f0e1ed1cb6d5",
       "docker/clawscan-runtime/tests/test_skillspector_bounded_packing.py": "04d62680025a8389e0f210df1c392a0b2e9630b8ec15bad63f63de9ac3ccd7c1",
       "docker/clawscan-runtime/tests/test_skillspector_input_budget.py": "206284a89344a12a69c79ef305cde5c5bad9ccfec1ac761b6cc2d803b6715ad1",
