@@ -206,6 +206,14 @@ Upstream pin changes must keep these gates green; remove a patch when upstream
 provides the equivalent tested behavior. The runtime updater follows A.I.G's Git
 HEAD rather than PyPI until a compatible release is available.
 
+Static MCP audits allow 160 agent steps (dynamic MCP sessions retain 80).
+The HTTP read timeout uses the existing complete-response budget, 300 seconds
+by default, so a slow first token does not hit a separate 60-second cutoff.
+The outer 30-minute scanner deadline remains in force. Static pre-scan
+checks preserve ordered tool-poisoning matches with Python 3.10-compatible
+searches instead of repeated backtracking
+across large bundles; hints are detected without enumerating every match.
+
 ## Native image publication
 
 Runtime Image uses the same native Linux amd64 and arm64 build/load/smoke jobs

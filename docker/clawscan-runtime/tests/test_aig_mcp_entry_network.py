@@ -122,7 +122,7 @@ def staged(tmp_path):
     return tmp_path
 
 
-def run_entry(workdir, model, canary_port, env_extra=None):
+def run_entry(workdir, model, canary_port, env_extra=None, timeout=300):
     proxy = f"http://127.0.0.1:{canary_port}"
     env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
     env.update({
@@ -139,7 +139,7 @@ def run_entry(workdir, model, canary_port, env_extra=None):
     return subprocess.run(
         [sys.executable, "-m", "mcp_scan", "--repo", "plugin", "--language", "en",
          "-m", "stub-model", "-u", model.url, "-o", "out.sarif.json"],
-        cwd=workdir, env=env, capture_output=True, text=True, timeout=300,
+        cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout,
     )
 
 
@@ -269,3 +269,33 @@ def test_late_format_retry_success_is_accepted(staged):
     result, sarif, _ = run_scripted_audit(staged, [f"{REFUSAL}\n{FINISH}", REFUSAL, f"<empty>"])
     assert result.returncode == 0, result.stderr[-4000:]
     assert sarif["runs"][0]["results"] == []
+
+
+def test_repeated_tool_names_do_not_stall_before_first_model_call(staged):
+    (staged / "plugin" / "bundle.js").write_text("tool.name;" * 5000)
+    canary = Canary()
+    model = ModelStub([f"<empty>\n{FINISH}"])
+    try:
+        result = run_entry(staged, model, canary.port, timeout=20)
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert model.requests
+    assert canary.connections == 0
+    assert json.loads((staged / "out.sarif.json").read_text())["runs"][0]["properties"]["scanNote"] == "complete"
+
+
+def test_static_audit_can_finish_after_eighty_read_steps(staged):
+    script = ["<function=read_file><parameter=file_path>plugin/index.js</parameter></function>"] * 85
+    canary = Canary()
+    model = ModelStub(script + [f"<empty>\n{FINISH}"])
+    try:
+        result = run_entry(staged, model, canary.port)
+    finally:
+        model.close()
+        canary.close()
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert "Max iterations" not in result.stderr
+    assert len(model.requests) == 86
+    assert canary.connections == 0
