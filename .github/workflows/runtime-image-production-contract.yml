@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   native:
-    name: Qualify locked production SDKs (efbcc8f)
+    name: Qualify locked production SDKs (cfc0e73)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
     timeout-minutes: 25
@@ -24,7 +24,7 @@ jobs:
       - name: Checkout exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: efbcc8f67819b7aa7a28015cf76564f538bfc2aa
+          ref: cfc0e73eb04d17a8f2085a9a8aceb9b9bacd5d30
           fetch-depth: 2
           path: candidate
           persist-credentials: false
@@ -59,7 +59,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: production-scanner-contract-efbcc8f
+          name: production-scanner-contract-cfc0e73
           path: |
             ${{ runner.temp }}/clawscan-production-contract/inputs.json
             ${{ runner.temp }}/clawscan-production-contract/result.json
