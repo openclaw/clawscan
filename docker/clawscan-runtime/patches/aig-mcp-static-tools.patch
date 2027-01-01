@@ -482,6 +482,30 @@ index 14fba93..65e7dae 100644
          # 用于估算压缩阈值，不依赖接口动态返回模型规格。
          self.context_window = context_window
          self.stream_timeout = stream_timeout
+@@ -87,11 +87,11 @@
+         ret = ""
+         usage = None
+
++        deadline = getattr(self, "stream_timeout", 300)
+         for chunk in response:
+             # A provider may keep a broken stream alive with empty heartbeat
+             # chunks. The SDK read timeout resets for every chunk, so enforce
+             # a deadline for the complete response as well.
+-            deadline = getattr(self, "stream_timeout", 300)
+             if time.monotonic() - started > deadline:
+                 close = getattr(response, "close", None)
+                 if close:
+@@ -118,6 +118,10 @@
+             if content:
+                 ret += content
+
++        if time.monotonic() - started > deadline:
++            raise TimeoutError(
++                f"LLM streaming response exceeded the {deadline}-second deadline"
++            )
+         return ret, usage
+
+     def _normalize_usage(self, usage) -> dict | None:
 --- a/mcp_scan/utils/pre_scan.py
 +++ b/mcp_scan/utils/pre_scan.py
 @@ -97,7 +97,7 @@
@@ -489,17 +513,44 @@ index 14fba93..65e7dae 100644
      (
          'mcp_tool_poisoning',
 -        re.compile(r'tool.*?(name|description).*?(override|replace|hijack|inject|poison)', re.IGNORECASE | re.DOTALL),
-+        re.compile(r'\A(?>.*?tool)(?>.*?(?:name|description)).*?(?:override|replace|hijack|inject|poison)', re.IGNORECASE | re.DOTALL),
++        re.compile(r'override|replace|hijack|inject|poison', re.IGNORECASE),
          'Code contains patterns that may modify, wrap, or replace MCP tool definitions to inject malicious logic',
      ),
      (
-@@ -143,8 +143,7 @@
+@@ -112,6 +112,21 @@
+ _SKIP_EXTS = {'.pyc', '.pyo', '.pyd', '.exe', '.bin', '.dll', '.so', '.dylib', '.png', '.jpg', '.gif', '.ico'}
+ _SKIP_FILES = {'_VERDICT.txt', '_GROUND_TRUTH.txt', '_EVAL.txt'}
+ _MAX_FILE_SIZE = 512 * 1024  # 512KB
++
++
++_TOOL_PREFIX = re.compile(r'tool', re.IGNORECASE)
++_TOOL_DEFINITION = re.compile(r'name|description', re.IGNORECASE)
++
++
++def _pattern_matches(content: str, name: str, regex: re.Pattern) -> bool:
++    stages = (_TOOL_PREFIX, _TOOL_DEFINITION, regex) if name == 'mcp_tool_poisoning' else (regex,)
++    offset = 0
++    for stage in stages:
++        match = stage.search(content, offset)
++        if match is None:
++            return False
++        offset = match.end()
++    return True
+
+
+ def pre_scan(repo_dir: str) -> str:
+@@ -143,12 +158,11 @@
              # strip them so the hint text stays JSON-serializable.
              rel_path = strip_surrogates(rel_path)
              for pattern_name, regex, description in _PATTERNS:
 -                matches = regex.findall(content)
 -                if matches:
-+                if regex.search(content):
++                if _pattern_matches(content, pattern_name, regex):
                      # Collect the lines where the match occurred
                      lines_hit = []
                      for i, line in enumerate(content.splitlines(), 1):
+-                        if regex.search(line):
++                        if _pattern_matches(line, pattern_name, regex):
+                             lines_hit.append((i, line.strip()[:120]))
+                             if len(lines_hit) >= 3:
+                                 break
