@@ -701,13 +701,19 @@ func canonicalExpectedVerdict(verdict string) string {
 }
 
 func runBenchmarkTarget(opts Options, ctx RunContext, env map[string]string, now func() time.Time, target string) (Artifact, error) {
-	caseOpts := opts
-	caseOpts.Target = target
-	caseOpts.Benchmark = nil
-	caseOpts.OutputPath = ""
 	ctx.Env = env
 	ctx.Now = now
-	return Run(caseOpts, ctx)
+	return Run(benchmarkCaseOptions(opts, target), ctx)
+}
+
+func benchmarkCaseOptions(opts Options, target string) Options {
+	opts.Target = target
+	opts.Benchmark = nil
+	opts.OutputPath = ""
+	if isTemplate, _, err := templateTarget(target); err == nil && !isTemplate {
+		opts.TargetKind = targetKindSkill
+	}
+	return opts
 }
 
 func materializeOpenClawBenchmarkRowContext(ctx context.Context, root string, row OpenClawBenchmarkRow) (string, error) {
